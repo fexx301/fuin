@@ -214,8 +214,10 @@
   // unreachable means the evidence is unavailable. ----
   async function tdxVerify(quote, cacheKey, cfg, code) {
     let coll = COLLATERAL.get(cacheKey);
-    if (!coll) try { coll = await root.Dcap.collateral(quote, cfg.pccs); COLLATERAL.set(cacheKey, coll); }
+    // one retry, as fuin.attestation does: a single dropped request would otherwise be refused as a bad quote (CI hit it)
+    for (let attempt = 1; !coll && attempt <= 2; attempt++) try { coll = await root.Dcap.collateral(quote, cfg.pccs); COLLATERAL.set(cacheKey, coll); }
     catch (e) {
+      if (attempt === 1) { await new Promise((s) => setTimeout(s, cfg.collateralRetryMs ?? 3000)); continue; }
       let up = false;
       try { up = (await fetch(cfg.pccs.replace(/\/$/, '') + '/tdx/certification/v4/qe/identity')).ok; } catch { up = false; }
       if (!up) throw new Unavailable('TDX collateral service unreachable');

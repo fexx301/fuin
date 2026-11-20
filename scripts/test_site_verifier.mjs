@@ -35,6 +35,12 @@ const check = async (name, cert, want, net = true, over = {}) => {
   const ok = got === want; fails += !ok;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}: ${got}${ok ? '' : ' (want ' + want + ')'}${retries ? ` (after ${retries} retry for an RPC outage)` : ''}`);
 };
+// a collateral download that drops once is retried, not refused (runs first: collateral is cached per quote afterwards)
+{ const real = ctx.Dcap; let drops = 1;  // the module object is read-only: swap the global for a wrapper
+  ctx.Dcap = { verify: real.verify, collateral: (...a) => (drops-- > 0 ? Promise.reject(new Error('Failed to get collateral')) : real.collateral(...a)) };
+  const e0 = F.rounds[0].certs[0];
+  await check(`collateral dropped once, then retried (${e0.file})`, e0.cert, 'VERIFIED', true, { collateralRetryMs: 100 });
+  ctx.Dcap = real; }
 for (const r of F.rounds) for (const e of r.certs) await check(e.file, e.cert, 'VERIFIED');
 const base = F.rounds.find((r) => r.id === 'near-dev-60-r1').certs.find((e) => /qwen/i.test(e.cert.run.model_id)).cert;  // r1 qwen, by id: round order changes as rounds are added
 const mut = (fn) => { const c = clone(base); fn(c); return c; };
