@@ -1,8 +1,9 @@
 name: re-verify
-# The whole judge path, each day through judging (NEAR HACKATHON judging, Nov 16-18, 2026): every published certificate
-# verified keyless, every tamper fixture, the unit tests, the canonical TEE scorer rebuild (Docker) and the in-browser
-# verifier. It catches anything that would stop a certificate verifying: Intel collateral or TCB status, NVIDIA's NRAS,
-# NEAR's archival RPC, OutLayer's worker approvals, NEAR's deployment repo. No secrets: it runs as a stranger would.
+# The whole judge path, run in parallel jobs with uv, Cargo and Docker registry caching: every published certificate
+# verified keyless, every tamper fixture, the Python and Rust unit tests, the canonical TEE scorer and asker rebuilds
+# (Docker, in parallel) and the in-browser verifier. It catches anything that would stop a certificate verifying: Intel
+# collateral or TCB status, NVIDIA's NRAS, NEAR's archival RPC, OutLayer's worker approvals, NEAR's deployment repo.
+# No secrets: it runs as a stranger would.
 on:
   schedule:
     - cron: "17 6,18 * * *"  # twice a day: GitHub runs schedules best-effort and skipped one on Nov 7
@@ -12,20 +13,181 @@ permissions:
   contents: read
 
 jobs:
-  review:
+  verify-certs:
+    name: Verify real certificates
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - name: The TEE scorer's pinned Rust toolchain, so its tests against Python run too
-        run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-wasip2
-      - name: scripts/review.sh (retries a public service's rate limit; never retries a verdict)
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Verify all published certificates (retries outages, never verdicts)
         run: |
-          set -o pipefail
-          scripts/review.sh 2>&1 | tee review.log
+          set -uo pipefail
+          unset NEARAI_API_KEY
+          export FUIN_CACHE_DIR="$PWD/.fuin-cache"
+          tmp=$(mktemp -d)
+          workers=${FUIN_REVIEW_WORKERS:-3}
+          certs=(examples/cert-*.json)
+          pids=()
+          for c in "${certs[@]}"; do
+            while [ "${#pids[@]}" -ge "$workers" ]; do
+              next=()
+              for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null && next+=("$pid"); done
+              pids=("${next[@]}")
+              [ "${#pids[@]}" -lt "$workers" ] || sleep 0.5
+            done
+            ( out="$tmp/$(basename "$c").out"
+              for try in 1 2 3 4; do
+                uv run --frozen fuin verify "$c" > "$out"; rc=$?
+                if [ $rc -eq 2 ] && grep -q "evidence_unavailable" "$out" && [ $try -lt 4 ]; then sleep $((60 * try)); continue; fi
+                break
+              done
+              echo $rc > "$tmp/$(basename "$c").rc" ) &
+            pids+=($!)
+            sleep 1
+          done
+          wait
+          fail=0
+          for c in "${certs[@]}"; do
+            if [ "$(cat "$tmp/$(basename "$c").rc")" -eq 0 ]; then head -1 "$tmp/$(basename "$c").out"
+            else cat "$tmp/$(basename "$c").out"; fail=1; fi
+          done | tee verify-certs.log
+          rm -rf "$tmp"
+          exit $fail
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: review-${{ github.run_id }}
-          path: review.log
+          name: verify-certs-${{ github.run_id }}
+          path: verify-certs.log
+
+  tamper-fixtures:
+    name: Tamper fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Verify every tamper fixture against its expected verdict
+        run: |
+          set -o pipefail
+          unset NEARAI_API_KEY
+          export FUIN_CACHE_DIR="$PWD/.fuin-cache"
+          uv run --frozen python scripts/check_fixtures.py examples/tampered/manifest.json 2>&1 | tee tamper-fixtures.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tamper-fixtures-${{ github.run_id }}
+          path: tamper-fixtures.log
+
+  tests:
+    name: Python & Rust unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        with:
+          enable-cache: true
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            contract
+            tee
+            ask
+      - run: uv sync --frozen
+      - run: uv run --frozen pytest -q
+      - run: uv run --frozen python scripts/leak_guard.py
+      - run: cargo test --locked
+        working-directory: contract
+      - run: cargo test --release --locked
+        working-directory: tee
+      - run: cargo test --release --locked
+        working-directory: ask
+
+  wasm-rebuilds:
+    name: Canonical Docker WASM rebuilds
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Cargo registry for Docker WASM builds
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fuin-cargo-cache
+          key: docker-wasm-cargo-${{ hashFiles('tee/Cargo.lock', 'ask/Cargo.lock') }}
+          restore-keys: |
+            docker-wasm-cargo-
+      - name: Rebuild TEE scorer and all pinned askers in parallel
+        env:
+          FUIN_CARGO_CACHE: ${{ runner.temp }}/fuin-cargo-cache
+        run: |
+          set -euo pipefail
+          mkdir -p "$FUIN_CARGO_CACHE/registry/cache" "$FUIN_CARGO_CACHE/registry/index"
+          dtmp=$(mktemp -d)
+          pin=$(python3 -c 'import json; print(json.load(open("policy/tee-v2.json"))["current"])')
+          # Pull the pinned Rust image once before launching parallel containers
+          docker pull rust@sha256:e14e87345b4d5964ddcc3491d27ee046a0f23820f340c3c1e24da6880141f7c0
+          ( if out=$(tee/build-docker.sh 2>"$dtmp/scorer.err"); then
+              built=$(printf '%s\n' "$out" | tail -1 | cut -d' ' -f1)
+              if [ "$built" = "$pin" ]; then
+                echo "ok   TEE scorer: $built = current pin" > "$dtmp/scorer.out"; echo 0 > "$dtmp/scorer.rc"
+              else
+                echo "FAIL TEE scorer: rebuilt $built, pin is $pin" > "$dtmp/scorer.out"; echo 1 > "$dtmp/scorer.rc"
+              fi
+            else
+              echo "FAIL TEE scorer: tee/build-docker.sh exited non-zero" > "$dtmp/scorer.out"; echo 1 > "$dtmp/scorer.rc"
+            fi ) &
+          aidx=0
+          while read -r apin acommit; do
+            [ -n "$apin" ] || continue
+            aidx=$((aidx + 1))
+            [ -z "$acommit" ] || git cat-file -e "$acommit^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$acommit"
+            ( if out=$(ask/build-docker.sh "$acommit" 2>"$dtmp/asker-$aidx.err"); then
+                built=$(printf '%s\n' "$out" | tail -1 | cut -d' ' -f1)
+                if [ "$built" = "$apin" ]; then
+                  echo "ok   Asker ($acommit): $built = pinned asker" > "$dtmp/asker-$aidx.out"; echo 0 > "$dtmp/asker-$aidx.rc"
+                else
+                  echo "FAIL Asker ($acommit): rebuilt $built, pin is $apin" > "$dtmp/asker-$aidx.out"; echo 1 > "$dtmp/asker-$aidx.rc"
+                fi
+              else
+                echo "FAIL Asker ($acommit): ask/build-docker.sh exited non-zero" > "$dtmp/asker-$aidx.out"; echo 1 > "$dtmp/asker-$aidx.rc"
+              fi ) &
+          done < <(python3 -c 'import json
+          for a in json.load(open("policy/tee-v2.json")).get("askers", []): print(a["wasm_sha256"], a.get("commit", ""))')
+          wait
+          fail=0
+          cat "$dtmp/scorer.out"
+          [ "$(cat "$dtmp/scorer.rc")" -eq 0 ] || { tail -n 40 "$dtmp/scorer.err"; fail=1; }
+          for k in $(seq 1 "$aidx"); do
+            cat "$dtmp/asker-$k.out"
+            [ "$(cat "$dtmp/asker-$k.rc")" -eq 0 ] || { tail -n 40 "$dtmp/asker-$k.err"; fail=1; }
+          done
+          rm -rf "$dtmp"
+          exit $fail
+
+  browser-verifier:
+    name: Browser verifier (Node)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run site/verify.js on all certificates and tamper cases
+        run: |
+          set -o pipefail
+          node scripts/test_site_verifier.mjs 2>&1 | tee browser-verifier.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-verifier-${{ github.run_id }}
+          path: browser-verifier.log
