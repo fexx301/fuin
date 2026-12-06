@@ -2,11 +2,12 @@
  * Local: schema, rows, Merkle roots (RFC 8785 + domain-tagged SHA-256), sealed policy, every EIP-191 signature,
  * revealed proofs, exact request bytes, re-score. Network (NEAR RPC, CORS-enabled): registry record, transaction
  * receipts, seed block, audit sample; the Intel TDX quote (Phala's WebAssembly build of dcap-qvl, collateral from a public
- * PCCS mirror) against the approved application and OS measurements; the deployment trace (NEAR's attested deployment log
- * replayed to public compose files on GitHub, YAML read with js-yaml); a TEE score's OutLayer record (its TDX quote, task
- * hash, the worker's approval at the execution's block, the request and result on chain), which is a zero-reveal round's
- * only score check. Not in a browser: NVIDIA's GPU verdict (NRAS blocks browsers). VERIFIED therefore needs fuin verify's
- * recorded result for it on this exact, unmodified certificate; otherwise the result is PARTIAL (run `fuin verify`).
+ * PCCS mirror, cached by (quote_type, fmspc, ca)) against the approved application and OS measurements; the deployment trace
+ * (NEAR's attested deployment log replayed to public compose files on GitHub, YAML read with js-yaml, cached by coordinates
+ * with file_sha256 checked on every read); a TEE score's OutLayer record (its TDX quote, task hash, the worker's approval at
+ * the execution's block, the request and result on chain), which is a zero-reveal round's only score check. Not in a browser:
+ * NVIDIA's GPU verdict (NRAS blocks browsers). VERIFIED therefore needs fuin verify's recorded result for it on this exact,
+ * unmodified certificate; otherwise the result is PARTIAL (run `fuin verify`).
  * Needs globals: Noble, Yaml, Dcap, crypto.subtle, fetch.
  */
 (function (root) {
@@ -15,9 +16,21 @@
   const dec = new TextDecoder('utf-8', { fatal: true });
 
   class Refused extends Error { constructor(code, where) { super(code); this.code = code; this.where = where; } }
-  class CantCertify extends Error { constructor(code) { super(code); this.code = code; } }
+  class CantCertify extends Error { constructor(code, where) { super(code); this.code = code; this.where = where; } }
   class Unavailable extends Error {}
-  const COLLATERAL = new Map();  // Intel-signed TDX collateral per quote, cached for the session (verify() still checks it every time)
+
+  // Intel-signed TDX PCS collateral cached by (pccs, quote_type, fmspc, ca) with 1h TTL bounded by tcb_info.nextUpdate.
+  // verify() still checks every quote's signature chain and measurements on every call.
+  const COLLATERAL = new Map();
+  const COLLATERAL_INFLIGHT = new Map();
+  const COLLATERAL_TTL_MS = 3600000;
+
+  // Immutable compose files cached by (repo, commit, file) -> Uint8Array and sha256 -> parsed YAML.
+  // Callers ALWAYS verify file_sha256 against the raw bytes on every read (never skipped on cache hit).
+  const COMPOSE_BYTES = new Map();
+  const COMPOSE_INFLIGHT = new Map();
+  const COMPOSE_YAML = new Map();
+
   const req = (cond, code, where) => { if (!cond) throw new Refused(code, where); };
 
   // ---- bytes ----
@@ -59,7 +72,9 @@
     let level = leaves;
     while (level.length > 1) {
       if (level.length % 2) level = [...level, level[level.length - 1]];
-      const next = []; for (let j = 0; j < level.length; j += 2) next.push(await parent(level[j], level[j + 1])); level = next;
+      const pairs = [];
+      for (let j = 0; j < level.length; j += 2) pairs.push(parent(level[j], level[j + 1]));
+      level = await Promise.all(pairs);
     }
     return level[0];
   }
@@ -156,34 +171,88 @@
   }
 
   // ---- NEAR RPC ----
-  // Finalized transactions and blocks fetched by height or hash never change, so one page visit asks for each once
-  // (re-verifying under each cheat would otherwise trip public RPC rate limits). Answers at `final` finality (the registry
-  // record, the account's keys, the chain head) are reused for a minute: a closed round's record can't change, and a
-  // minute-old head only bounds the seed-block search. Keyed by the configured endpoint.
-  const RPC_CACHE = new Map(), FINAL_TTL_MS = 60000;
-  let RPC_FALLBACK = [];  // other archival endpoints, tried alternately on retries (set per verify from cfg.rpcFallback)
+  // Finalized transactions and blocks fetched by height or hash never change, so one page visit asks for each once.
+  // Answers at `final` finality (the registry record, the account's keys, the chain head) are reused for a minute.
+  // In-flight deduplication prevents parallel stages from issuing the same RPC twice; adaptive 429 cooldown keeps
+  // bursts under public archival rate limits.
+  const RPC_CACHE = new Map(), RPC_INFLIGHT = new Map(), RPC_DEPRECATED_UNTIL = new Map(), FINAL_TTL_MS = 60000;
+  let RPC_FALLBACK = [], RPC_ATTEMPTS = 10, RPC_RETRY_MS = 600;
+  let rpcNextAt = 0, rpcCooldownUntil = 0, rpcCurInterval = 180;
+  const RPC_MIN_INTERVAL = 180;
+
+  async function paceRpc(url) {
+    if (RPC_ATTEMPTS <= 2 || /127\.0\.0\.1|localhost/.test(url)) return;
+    while (true) {
+      const now = Date.now();
+      const ready = Math.max(rpcNextAt, rpcCooldownUntil);
+      if (now >= ready) {
+        rpcNextAt = now + rpcCurInterval;
+        return;
+      }
+      await new Promise((s) => setTimeout(s, ready - now));
+    }
+  }
+  function noteRpc429(waitMs) {
+    rpcCurInterval = Math.min(Math.max(rpcCurInterval * 1.6, 1300), 2500);
+    rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + Math.min(Math.max(waitMs, 4000), 15000));
+  }
+  function noteRpcOk() {
+    if (rpcCurInterval > RPC_MIN_INTERVAL) rpcCurInterval = Math.max(RPC_MIN_INTERVAL, rpcCurInterval * 0.95);
+  }
+
+  async function rpcFetch(url, method, params) {
+    const allUrls = [url, ...RPC_FALLBACK.filter((u) => u !== url)];
+    let last;
+    for (let a = 0; a < RPC_ATTEMPTS; a++) {
+      const now = Date.now();
+      const liveUrls = allUrls.filter((u) => (RPC_DEPRECATED_UNTIL.get(u) || 0) <= now);
+      const urls = liveUrls.length ? liveUrls : allUrls;
+      const target = urls[a % urls.length];
+      let wait = RPC_RETRY_MS * (a + 1);
+      try {
+        await paceRpc(target);
+        const r = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'fuin', method, params }) });
+        if ([429, 502, 503, 504].includes(r.status)) {
+          let txt = ''; try { txt = await r.text(); } catch { /* ignore */ }
+          if (/DEPRECATED/i.test(txt)) {
+            RPC_DEPRECATED_UNTIL.set(target, Date.now() + 300000);
+            wait = urls.length > 1 ? 200 : wait;
+          } else {
+            if (r.status === 429) {
+              const ra = Number(r.headers.get('retry-after')) || 0;
+              wait = Math.max(Math.min(1000 * 2 ** a, 30000), ra > 0 ? Math.min(1000 * ra, 30000) : 0);
+              noteRpc429(wait);
+            }
+          }
+          throw new Error('HTTP ' + r.status);
+        }
+        const d = await r.json();
+        if (d.error) {
+          const s = JSON.stringify(d.error);
+          const transient = d.error.code === -429 || /DEPRECATED|TOO_MANY_REQUESTS/i.test(s);
+          if (/DEPRECATED/i.test(s)) { RPC_DEPRECATED_UNTIL.set(target, Date.now() + 300000); wait = urls.length > 1 ? 200 : wait; }
+          else if (transient) noteRpc429(wait);
+          const e = new Error(s.slice(0, 300)); e.rpc = !transient; throw e;
+        }
+        noteRpcOk();
+        return d.result;
+      } catch (e) { if (e.rpc) throw e; last = e; if (a < RPC_ATTEMPTS - 1) await new Promise((s) => setTimeout(s, wait)); }
+    }
+    throw new Unavailable(`${method}: ${last && last.message}`);
+  }
+
   async function rpc(url, method, params) {
     const immutable = method === 'EXPERIMENTAL_tx_status' || ((method === 'block' || method === 'query') && params.block_id != null);
     const key = immutable || params.finality === 'final' ? url + ' ' + method + ' ' + JSON.stringify(params) : null;
     const hit = key && RPC_CACHE.get(key);
     if (hit && (immutable || Date.now() - hit.at < FINAL_TTL_MS)) return hit.value;
-    const urls = [url, ...RPC_FALLBACK.filter((u) => u !== url)];
-    let last;
-    for (let a = 0; a < 8; a++) {
-      let wait = 600 * (a + 1);
-      try {
-        const r = await fetch(urls[a % urls.length], { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'fuin', method, params }) });
-        // rate limited: back off exponentially (or as told), since public endpoints throttle bursts of verifications
-        if (r.status === 429) wait = Math.max(Math.min(1000 * 2 ** a, 8000), 1000 * (Number(r.headers.get('retry-after')) || 0));
-        if ([429, 502, 503, 504].includes(r.status)) throw new Error('HTTP ' + r.status);
-        const d = await r.json();
-        // a throttled or retired endpoint (as fuin.near._transient): try the other one; any other error is the answer
-        if (d.error) { const s = JSON.stringify(d.error), e = new Error(s.slice(0, 300)); e.rpc = !(d.error.code === -429 || /DEPRECATED|TOO_MANY_REQUESTS/i.test(s)); throw e; }
-        if (key) RPC_CACHE.set(key, { value: d.result, at: Date.now() });
-        return d.result;
-      } catch (e) { if (e.rpc) throw e; last = e; await new Promise((s) => setTimeout(s, wait)); }
-    }
-    throw new Unavailable(`${method}: ${last && last.message}`);
+    if (key && RPC_INFLIGHT.has(key)) return RPC_INFLIGHT.get(key);
+    const p = rpcFetch(url, method, params).then((val) => {
+      if (key) RPC_CACHE.set(key, { value: val, at: Date.now() });
+      return val;
+    }).finally(() => { if (key) RPC_INFLIGHT.delete(key); });
+    if (key) RPC_INFLIGHT.set(key, p);
+    return p;
   }
   const viewCall = async (url, account, method, args, blockId) => {
     const at = blockId == null ? { finality: 'final' } : { block_id: blockId };
@@ -194,7 +263,7 @@
     try { return (await rpc(url, 'block', height == null ? { finality: 'final' } : { block_id: height })).header; }
     catch (e) { if (e.rpc && /UNKNOWN_BLOCK/.test(e.message)) return null; throw e; }
   }
-  async function txReceipt(url, tx, sender, executor, method) {  // {height, args} of the call's successful receipt, or null
+  async function txReceipt(url, tx, sender, executor, method) {  // {height, blockHash, args} of the call's successful receipt, or null
     const r = await rpc(url, 'EXPERIMENTAL_tx_status', { tx_hash: tx, sender_account_id: sender, wait_until: 'FINAL' });
     const acts = {}; for (const x of r.receipts || []) acts[x.receipt_id] = ((x.receipt || {}).Action || {}).actions || [];
     acts[r.transaction_outcome.outcome.receipt_ids[0]] = r.transaction.actions;
@@ -204,32 +273,106 @@
       if (!call) continue;
       if (!('SuccessValue' in ro.outcome.status)) return null;
       let args = null; try { args = JSON.parse(dec.decode(b64(call.args))); } catch { /* unreadable arguments match nothing */ }
-      return { height: (await rpc(url, 'block', { block_id: ro.block_hash })).header.height, args };
+      const hdr = (await rpc(url, 'block', { block_id: ro.block_hash })).header;
+      return { height: hdr.height, blockHash: ro.block_hash, args };
     }
     return null;
   }
 
-  // ---- Intel TDX quote: collateral from the PCCS mirror, then Intel's chain. dcap-qvl reports a network failure and an
-  // unparseable quote with the same message, so ask the mirror directly: reachable means the quote is at fault (`code`),
-  // unreachable means the evidence is unavailable. ----
-  async function tdxVerify(quote, cacheKey, cfg, code) {
-    let coll = COLLATERAL.get(cacheKey);
-    // one retry, as fuin.attestation does: a single dropped request would otherwise be refused as a bad quote (CI hit it)
-    for (let attempt = 1; !coll && attempt <= 2; attempt++) try { coll = await root.Dcap.collateral(quote, cfg.pccs); COLLATERAL.set(cacheKey, coll); }
-    catch (e) {
-      if (attempt === 1) { await new Promise((s) => setTimeout(s, cfg.collateralRetryMs ?? 3000)); continue; }
-      let up = false;
-      try { up = (await fetch(cfg.pccs.replace(/\/$/, '') + '/tdx/certification/v4/qe/identity')).ok; } catch { up = false; }
-      if (!up) throw new Unavailable('TDX collateral service unreachable');
-      throw new Refused(code);
+  // ---- Intel TDX quote: extract (quote_type, fmspc, ca) + quote-specific PEM chain for FMSPC collateral caching ----
+  // OID 1.2.840.113741.1.13.1.4 (Intel SGX/TDX FMSPC) followed by OCTET STRING length 6.
+  const FMSPC_TAG = [0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf8, 0x4d, 0x01, 0x0d, 0x01, 0x04, 0x04, 0x06];
+  function findSubarray(hay, needle) {
+    outer: for (let i = 0; i <= hay.length - needle.length; i++) {
+      for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+      return i;
     }
+    return -1;
+  }
+  function parseQuoteKey(quote) {
+    try {
+      if (!quote || quote.length < 48) return null;
+      const dv = new DataView(quote.buffer, quote.byteOffset, quote.byteLength);
+      const teeType = dv.getUint32(4, true);
+      const qtype = teeType === 0x81 ? 'TDX' : teeType === 0x00 ? 'SGX' : null;
+      if (!qtype) return null;
+      let latin = '';
+      for (let i = 0; i < quote.length; i++) latin += String.fromCharCode(quote[i]);
+      const start = latin.indexOf('-----BEGIN CERTIFICATE-----');
+      const endTag = '-----END CERTIFICATE-----';
+      const end = latin.lastIndexOf(endTag);
+      if (start < 0 || end < start) return null;
+      const pemChain = latin.slice(start, end + endTag.length);
+      const m = pemChain.match(/-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----/);
+      if (!m) return null;
+      const bin = atob(m[1].replace(/\s+/g, ''));
+      const der = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      const pos = findSubarray(der, FMSPC_TAG);
+      if (pos < 0 || pos + FMSPC_TAG.length + 6 > der.length) return null;
+      const fmspc = hex(der.slice(pos + FMSPC_TAG.length, pos + FMSPC_TAG.length + 6)).toUpperCase();
+      const ca = bin.includes('Platform CA') ? 'platform' : bin.includes('Processor CA') ? 'processor' : null;
+      if (!ca) return null;
+      return { key: `${qtype}:${fmspc}:${ca}`, pemChain };
+    } catch { return null; }
+  }
+  function collateralFresh(pcs, at) {
+    const now = Date.now();
+    if (now - at >= COLLATERAL_TTL_MS) return false;
+    try {
+      const nxt = JSON.parse(pcs.tcb_info).nextUpdate;
+      if (nxt && Date.parse(nxt) - 60000 <= now) return false;
+    } catch { /* ignore unparseable nextUpdate */ }
+    return true;
+  }
+  function materializeCollateral(entry, parsed) {
+    if (!entry.hasPck || !parsed) return entry.pcs;
+    return { ...entry.pcs, pck_certificate_chain: parsed.pemChain };
+  }
+
+  // Collateral from the PCCS mirror (cached per FMSPC), then Intel's chain verified per quote.
+  async function tdxVerify(quote, _fallbackKey, cfg, code) {
+    const parsed = parseQuoteKey(quote);
+    const pccsBase = cfg.pccs.replace(/\/$/, '');
+    const ckey = parsed ? `${pccsBase}|${parsed.key}` : null;
+    let entry = ckey && COLLATERAL.get(ckey);
+    if (entry && !collateralFresh(entry.pcs, entry.at)) entry = null;
+    if (!entry) {
+      const fetchOne = async () => {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const raw = await root.Dcap.collateral(quote, cfg.pccs);
+            const hasPck = !!(raw && typeof raw === 'object' && 'pck_certificate_chain' in raw);
+            let pcs = raw;
+            if (hasPck) { pcs = { ...raw }; delete pcs.pck_certificate_chain; }
+            const stored = { pcs, hasPck, at: Date.now() };
+            if (ckey) COLLATERAL.set(ckey, stored);
+            return stored;
+          } catch (e) {
+            if (attempt === 1) { await new Promise((s) => setTimeout(s, cfg.collateralRetryMs ?? 3000)); continue; }
+            let up = false;
+            try { up = (await fetch(pccsBase + '/tdx/certification/v4/qe/identity')).ok; } catch { up = false; }
+            if (!up) throw new Unavailable('TDX collateral service unreachable');
+            throw new Refused(code);
+          }
+        }
+      };
+      if (ckey) {
+        let p = COLLATERAL_INFLIGHT.get(ckey);
+        if (!p) {
+          p = fetchOne().finally(() => COLLATERAL_INFLIGHT.delete(ckey));
+          COLLATERAL_INFLIGHT.set(ckey, p);
+        }
+        entry = await p;
+      } else {
+        entry = await fetchOne();
+      }
+    }
+    const coll = materializeCollateral(entry, parsed);
     try { return root.Dcap.verify(quote, coll); } catch (e) { throw new Refused(code); }
   }
 
   // ---- deployment trace: port of fuin/provenance.py trace(). NEAR's compose-manager attests its own action log with a
   // second TDX quote on the same machine; the log names each deployed compose file by repo commit and sha256. ----
-  // as fuin.provenance.served_as: under its own name, as a LoRA adapter on the service's base weights (vLLM --lora-modules
-  // JSON or SGLang --lora-paths name=path), or not at all
   function servedAs(cmd, model) {
     if (new RegExp('--served-model-name\\s+' + escRe(model) + '(\\s|$)').test(cmd)) return { adapter: null };
     let path = null;
@@ -244,6 +387,26 @@
   }
   class Untraced extends Error {}  // no log, or no deployed service serves the model: CAN'T CERTIFY deployment_untraced
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  async function fetchComposeBytes(repo, commit, file) {
+    const key = `${repo}\0${commit}\0${file}`;
+    const hit = COMPOSE_BYTES.get(key);
+    if (hit) return hit;
+    let p = COMPOSE_INFLIGHT.get(key);
+    if (!p) {
+      p = (async () => {
+        let r; try { r = await fetch(`https://raw.githubusercontent.com/${repo}/${commit}/${file}`); } catch { throw new Unavailable('GitHub unreachable'); }
+        if (r.status === 404 || r.status === 410) throw new Untraced(`${file}@${String(commit).slice(0, 10)} isn't in ${repo} (HTTP ${r.status})`);
+        if (!r.ok) throw new Unavailable(`GitHub HTTP ${r.status} for ${file}`);
+        const bytes = new Uint8Array(await r.arrayBuffer());
+        COMPOSE_BYTES.set(key, bytes);
+        return bytes;
+      })().finally(() => COMPOSE_INFLIGHT.delete(key));
+      COMPOSE_INFLIGHT.set(key, p);
+    }
+    return p;
+  }
+
   async function traceDeployment(rep, nonce, tdModel, cfg) {
     const cma = rep.compose_manager_attestation;
     if (!cma) throw new Untraced('no compose_manager_attestation in the report');
@@ -259,25 +422,37 @@
     let repo;
     try { repo = JSON.parse(rep.info.tcb_info.app_compose).docker_compose_file.match(/GITHUB_REPO=https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?\s/)[1]; }
     catch { throw new Untraced('measured app_compose pins no GITHUB_REPO'); }
-    const files = new Map();
+
     const compose = async (a) => {
-      const key = a.commit + ' ' + a.file;
-      if (!files.has(key)) {
-        let r; try { r = await fetch(`https://raw.githubusercontent.com/${repo}/${a.commit}/${a.file}`); } catch { throw new Unavailable('GitHub unreachable'); }
-        if (r.status === 404 || r.status === 410) throw new Untraced(`${a.file}@${String(a.commit).slice(0, 10)} isn't in ${repo} (HTTP ${r.status})`);  // no trace, not an outage (review 9)
-        if (!r.ok) throw new Unavailable(`GitHub HTTP ${r.status} for ${a.file}`);
-        const bytes = new Uint8Array(await r.arrayBuffer());
-        if (a.file_sha256) req(hex(await sha256(bytes)) === a.file_sha256, 'attestation_invalid');
-        let doc; try { doc = root.Yaml.load(dec.decode(bytes)); } catch { throw new Untraced(`${a.file} does not parse as YAML`); }
-        files.set(key, doc || {});
+      const bytes = await fetchComposeBytes(repo, a.commit, a.file);
+      const digest = hex(await sha256(bytes));
+      // Check file_sha256 on EVERY read (fresh or cached).
+      if (a.file_sha256) req(digest === a.file_sha256, 'attestation_invalid');
+      let doc = COMPOSE_YAML.get(digest);
+      if (!doc) {
+        try { doc = root.Yaml.load(dec.decode(bytes)) || {}; } catch { throw new Untraced(`${a.file} does not parse as YAML`); }
+        COMPOSE_YAML.set(digest, doc);
       }
-      return files.get(key);
+      return doc;
     };
+
+    const prefetch = async (actionsList) => {
+      const seen = new Set(), jobs = [];
+      for (const a of actionsList) {
+        const k = `${repo}\0${a.commit}\0${a.file}`;
+        if (!seen.has(k) && !COMPOSE_BYTES.has(k)) { seen.add(k); jobs.push(fetchComposeBytes(repo, a.commit, a.file)); }
+      }
+      if (jobs.length > 1) await Promise.allSettled(jobs);
+    };
+
+    const revActions = [...cma.actions].reverse();
+    await prefetch(revActions.filter((a) => (a.action === 'compose_up' || a.action === 'compose_down') && !(a.services && a.services.length)));
     const latest = new Map();  // service -> the last up/down action that touched it
-    for (const a of [...cma.actions].reverse()) {
+    for (const a of revActions) {
       if (a.action !== 'compose_up' && a.action !== 'compose_down') continue;
       for (const n of (a.services && a.services.length ? a.services : Object.keys((await compose(a)).services || {}))) if (!latest.has(n)) latest.set(n, a);
     }
+    await prefetch([...latest.values()].filter((a) => a.action === 'compose_up'));
     const serving = [];
     for (const [name, a] of latest) {
       if (a.action !== 'compose_up') continue;
@@ -337,7 +512,7 @@
     return pin;
   };
   async function teeLocal(ev, cert, cfg) {
-    const need = (c, code = 'tee_score_invalid') => req(c, code), b = cert.benchmark, r = cert.run;
+    const need = (c, code = 'tee_score_invalid') => req(c, code), b = cert.benchmark;
     const { rec, out } = await teeRecord(ev, cert, 'fuin-tee-evidence-v1', 'score');
     if (b.policy.audit.mode === cfg.supported.tee_audit && rec.wasm_hash !== b.policy.audit.scorer_wasm_sha256) throw new Refused('tee_score_mismatch');  // the sealed build
     need(out.v === 'fuin-tee-score-v1', 'tee_score_mismatch');
@@ -372,10 +547,14 @@
   async function askedLock(cert, cfg) {  // fuin/tee.py check_asked_lock: the project was locked at the seal block
     const a = cert.benchmark.policy.audit, h = cert.benchmark.seal_height, proj = a.asker_project, acct = proj.split('/')[0];
     const q = (kind, extra) => rpc(cfg.rpc, 'query', { request_type: kind, block_id: h, account_id: acct, ...extra });
-    const keys = (await q('view_access_key_list')).keys, code = (await q('view_account')).code_hash;
+    const [keysRes, acctRes, project, versions] = await Promise.all([
+      q('view_access_key_list'),
+      q('view_account'),
+      viewCall(cfg.rpc, cfg.tee.outlayer.contract, 'get_project', { project_id: proj }, h),
+      viewCall(cfg.rpc, cfg.tee.outlayer.contract, 'list_versions', { project_id: proj, from_index: 0, limit: 10 }, h),
+    ]);
+    const keys = keysRes.keys, code = acctRes.code_hash;
     req(Array.isArray(keys) && keys.length === 0 && code === '11111111111111111111111111111111', 'tee_asked_unlocked');
-    const project = await viewCall(cfg.rpc, cfg.tee.outlayer.contract, 'get_project', { project_id: proj }, h);
-    const versions = await viewCall(cfg.rpc, cfg.tee.outlayer.contract, 'list_versions', { project_id: proj, from_index: 0, limit: 10 }, h);
     req(project && project.owner === acct && project.active_version === a.asker_wasm_sha256 && Array.isArray(versions)
       && versions.length === 1 && versions[0].wasm_hash === a.asker_wasm_sha256, 'tee_asked_unlocked');
     return `${proj} was locked at the seal (block ${h}): its owner had no keys and no code, and its only version was the sealed asker`;
@@ -396,6 +575,9 @@
   async function teeRemote(ev, cert, cfg) {
     const rec = ev.record, T = cfg.tee, url = cfg.rpc, owner = cert.registry.owner;
     let quote; try { quote = b64(rec.tdx_quote); } catch { throw new Refused('tee_attestation_invalid'); }
+    // Run quote verification and chain tx lookup concurrently; always await quote checks first so quote refusals win.
+    const txP = rpc(url, 'EXPERIMENTAL_tx_status', { tx_hash: ev.transaction_hash, sender_account_id: owner, wait_until: 'FINAL' })
+      .then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
     const res = await tdxVerify(quote, rec.tdx_quote, cfg, 'tee_attestation_invalid');
     const td = res.report.TD10 || res.report.TD15; req(!!td, 'tee_attestation_invalid');
     req(res.status !== 'Revoked' && (parseInt(td.td_attributes.slice(0, 2), 16) & 1) === 0, 'tee_attestation_invalid');
@@ -403,8 +585,13 @@
     const rd = td.report_data.toLowerCase();
     req(rd.slice(0, 64) === await taskHashV1(rec) && /^0*$/.test(rd.slice(64)), 'tee_attestation_invalid');
     const m = { mrtd: td.mr_td, rtmr0: td.rt_mr0, rtmr1: td.rt_mr1, rtmr2: td.rt_mr2, rtmr3: td.rt_mr3 };
-    if (await viewCall(url, T.outlayer.register, 'is_measurements_approved', { measurements: m }, rec.block_height) !== true) throw new TeeUnapproved('tee_unapproved');
-    const st = await rpc(url, 'EXPERIMENTAL_tx_status', { tx_hash: ev.transaction_hash, sender_account_id: owner, wait_until: 'FINAL' });
+    const [approved, txRes] = await Promise.all([
+      viewCall(url, T.outlayer.register, 'is_measurements_approved', { measurements: m }, rec.block_height),
+      txP,
+    ]);
+    if (approved !== true) throw new TeeUnapproved('tee_unapproved');
+    if (!txRes.ok) throw txRes.e;
+    const st = txRes.v;
     const tx = st.transaction, call = (tx.actions && tx.actions[0] && tx.actions[0].FunctionCall) || {};
     req(tx.signer_id === owner && tx.receiver_id === T.outlayer.contract && call.method_name === 'request_execution', 'tee_score_invalid');
     let args; try { args = JSON.parse(dec.decode(b64(call.args))); } catch { throw new Refused('tee_score_invalid'); }
@@ -433,7 +620,6 @@
     need(b.policy && typeof b.policy === 'object', 'benchmark.policy'); str(b.seal_tx, 'benchmark.seal_tx'); num(b.seal_height, 'benchmark.seal_height');
     str(r.model_id, 'run.model_id'); num(r.run_index, 'run.run_index'); n32(r.preflight_nonce, 'run.preflight_nonce');
     need(r.model_report && Array.isArray(r.model_report.model_attestations), 'run.model_report');
-    // nested evidence too, so malformed input is refused here rather than crashing a later check (review 2; fuin/verify.py _validate)
     const hexBytes = (v) => typeof v === 'string' && v.length % 2 === 0 && /^[0-9a-fA-F]*$/.test(v);
     const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
     const jsonObj = (v) => { if (isObj(v)) return true; if (typeof v !== 'string') return false; try { return isObj(JSON.parse(v)); } catch { return false; } };
@@ -490,6 +676,8 @@
    * onStep(id, state, detail) with state in running|pass|fail|skip|info, for the UI. */
   async function verify(cert, cfg, onStep = () => {}) {
     RPC_FALLBACK = cfg.rpcFallback || [];
+    RPC_ATTEMPTS = cfg.rpcAttempts ?? 10;
+    RPC_RETRY_MS = cfg.rpcRetryMs ?? 600;
     const S = cfg.supported, deferred = [];
     let attMode = 'none';  // live: TDX checked here · recorded: shown from fuin verify · none: not checked
     let teeMode = 'none', groundMode = 'none', zeroReveal = false;  // teeMode live: the TEE score's OutLayer record checked here
@@ -498,11 +686,6 @@
     const start = async (id) => { step = id; await onStep(id, 'running', ''); };
     const pass = async (detail) => onStep(step, 'pass', detail);
     const local = async (id, fn) => { await start(id); await pass(await fn()); };
-    const online = async (id, fn) => {
-      await start(id);
-      try { await pass(await fn()); }
-      catch (e) { if (e instanceof Unavailable) { deferred.push(['evidence_unavailable', e.message]); await onStep(id, 'skip', 'unavailable: ' + e.message); } else throw e; }
-    };
     try {
       await start('schema'); validate(cert, S); await pass('every field has the right type and form');
       const { benchmark: b, run: r, audit: a } = cert, n = b.n, items = r.items, tr = zeroReveal = isTee(b.policy, S);
@@ -519,9 +702,12 @@
       });
       await local('commitments', async () => {
         bl = items.map((it) => unhex(it.benchmark_leaf));
-        const broot = hex(await merkleRoot(bl)); req(broot === b.root, 'merkle_root_mismatch');
-        rl = []; for (const it of items) rl.push(await runLeaf(it.i, bl[it.i], unhex(it.req_sha256), unhex(it.resp_sha256), it.score));
-        const rroot = hex(await merkleRoot(rl)); req(rroot === r.run_root, 'run_root_mismatch');
+        const brootP = merkleRoot(bl);
+        rl = await Promise.all(items.map((it) => runLeaf(it.i, bl[it.i], unhex(it.req_sha256), unhex(it.resp_sha256), it.score)));
+        const [brootRaw, rrootRaw] = await Promise.all([brootP, merkleRoot(rl)]);
+        const broot = hex(brootRaw), rroot = hex(rrootRaw);
+        req(broot === b.root, 'merkle_root_mismatch');
+        req(rroot === r.run_root, 'run_root_mismatch');
         return `benchmark root ${broot.slice(0, 12)}… and run root ${rroot.slice(0, 12)}… rebuilt from all ${n} rows`;
       });
       await local('policy', async () => {
@@ -531,14 +717,12 @@
         const e3 = !!b.policy.request && b.policy.request.template === S.template_v3;
         req(sn in S.scorers && (!tr || ak || isHex32(tw)) && (!ak || (isHex32(asker[0]) && typeof asker[1] === 'string'))
           && jcs(b.policy) === jcs(makePolicy(n, b.policy.models, S, sn, tw, e3, asker)), 'policy_mismatch');
-        // a sampled v3 round's reveals must be re-encrypted (secp256k1 ECDH), which this page doesn't do yet: say so
         if (e3 && !tr) throw new CantCertify('policy_unsupported');
         req(jcs(Object.keys(b.policy.models).sort()) === jcs([...b.models].sort()) && r.model_id in b.policy.models, 'policy_mismatch');
         req(Object.values(b.policy.models).every((s) => Object.keys(s).every((x) => S.allowed_settings.includes(x))), 'policy_mismatch');
-        // the TEE rebuilds each request from the canonical policy: integer or boolean settings, in sorted order (review 10; fuin/policy.py)
         if (tr) req(Object.values(b.policy.models).every((s) => jcs(Object.keys(s)) === jcs(Object.keys(s).sort())
           && Object.values(s).every((v) => Number.isInteger(v) || typeof v === 'boolean')), 'policy_mismatch');
-        if (tr) {  // zero-reveal: no sample at all; every item is re-scored in the TEE instead
+        if (tr) {
           k = 0;
           req(a.mode === b.policy.audit.mode && a.k === 0 && a.indices.length === 0 && a.reveals.length === 0, 'audit_sample_mismatch');
           const how = ak ? `asked once per item inside the TEE by asker ${asker[0].slice(0, 12)}… in ${asker[1]}` : `TEE-scored by scorer ${tw.slice(0, 12)}…`;
@@ -569,7 +753,7 @@
           req(await verifyProof(rl[x.i], x.i, n, x.proof_run.map(unhex), unhex(r.run_root)), 'reveal_mismatch');
           const rq = b64(x.request_b64), rs = b64(x.response_b64);
           req(hex(await sha256(rq)) === it.req_sha256 && hex(await sha256(rs)) === it.resp_sha256, 'signature_text_mismatch');
-          const nonce = b.policy.request.template === S.template_v2  // v2: bound to the seal block, so no request predates the seal (v3 never reaches here)
+          const nonce = b.policy.request.template === S.template_v2
             ? hex(await sha256(enc.encode('fuin-nonce-v2'), unhex(x.item.request_nonce), b58decode(b.seal_block_hash))) : x.item.request_nonce;
           const expected = enc.encode(JSON.stringify({ model: r.model_id, messages: [{ role: 'user', content: x.item.question }], stream: false, user: nonce, ...b.policy.models[r.model_id] }));
           req(eq(rq, expected), 'request_policy_mismatch');
@@ -610,162 +794,232 @@
         catch (e) { if (!(e instanceof TeeUnapproved)) throw e; deferred.push(['tee_unapproved', 'the grounding build, or the near/docs commit it cites, is not one this verifier pins']); await onStep('ground', 'fail', 'tee_unapproved'); }
       }
 
-      const gpu = cfg.recorded ? 'GPU (NVIDIA NRAS): recorded by fuin verify, not checked here'
-        : 'GPU (NVIDIA NRAS blocks browsers): not checked here; run fuin verify';
-      const approvedTd = new Map();  // signer -> its model quote's measurements, for the same-machine check of the trace
-      const reps = r.model_report.model_attestations.filter((x) => used.has(String(x.signing_address).toLowerCase()));
-      if (root.DcapReady && !root.Dcap) { await onStep('attestation', 'running', 'loading the Intel TDX verifier…'); try { await root.DcapReady; } catch { /* falls back below */ } }
-      let acceptedRep = null;  // the one report accepted for this run: the trace below uses it (review 4)
-      if (root.Dcap && reps.length && reps.every((x) => x.intel_quote)) {
-        await online('attestation', async () => {
-          const out = [], accepted = [];
-          for (const rep of reps) {
-            const res = await tdxVerify(unhex(rep.intel_quote), rep.intel_quote, cfg, 'attestation_invalid');
-            req(res.status !== 'Revoked', 'tcb_revoked');
-            const td = res.report.TD10 || res.report.TD15; req(!!td, 'attestation_invalid');
-            const signer = String(rep.signing_address).toLowerCase().replace(/^0x/, '');
-            req(td.report_data === signer.padEnd(64, '0') + r.preflight_nonce && rep.request_nonce === r.preflight_nonce, 'attestation_invalid');
-            req((parseInt(td.td_attributes.slice(0, 2), 16) & 1) === 0, 'attestation_invalid');
-            const compose = rep.info.tcb_info.app_compose, ch = hex(await sha256(enc.encode(compose)));
-            req(td.mr_config_id === '01' + ch + '00'.repeat(15), 'attestation_invalid');
-            let rt = new Uint8Array(48);
-            for (const ev of rep.event_log) {
-              if (ev.imr !== 3) continue;
-              const le = new Uint8Array(4); new DataView(le.buffer).setUint32(0, ev.event_type, true);
-              const d = new Uint8Array(await crypto.subtle.digest('SHA-384', concat([le, enc.encode(':' + ev.event + ':'), unhex(ev.event_payload)])));
-              if (ev.digest) req(hex(d) === String(ev.digest).toLowerCase(), 'attestation_invalid');  // a logged (non-empty) digest must match, as the CLI checks it
-              rt = new Uint8Array(await crypto.subtle.digest('SHA-384', concat([rt, d])));
-            }
-            req(hex(rt) === td.rt_mr3, 'attestation_invalid');
-            // the application (compose hash) and the OS it runs on (MRTD, RTMR0-2, os_image_hash) must both be approved
-            // approved under the model the report names; exactly one report may be accepted, for the run's model (below)
-            const entry = (cfg.attestationPolicy.models[rep.model_name] || {})[ch];
-            const osOk = !!entry && rep.info.os_image_hash === entry.os_image_hash
-              && entry.os_measurements.some((m) => ['mr_td', 'rt_mr0', 'rt_mr1', 'rt_mr2'].every((k) => m[k] === td[k]));
-            if (!osOk) {
-              out.push(`${rep.model_name}: quote ${res.status} but ${entry ? 'its OS measurements (MRTD, RTMR0-2) are' : `configuration ${ch.slice(0, 10)}… is`} not approved in ${cfg.attestationPolicy.version}`); continue;
-            }
-            accepted.push({ rep, td });
-            out.push(`quote ${res.status}${res.advisory_ids && res.advisory_ids.length ? ' (advisories ' + res.advisory_ids.join(',') + ')' : ''}, signer+nonce bound, debug off, MRCONFIGID and RTMR3 match, compose ${ch.slice(0, 10)}… and OS ${td.mr_td.slice(0, 10)}… approved by ${cfg.attestationPolicy.version}`);
-          }
-          // like the CLI: one accepted report, for the run's model, from the run's one signer; else defer (later checks can still refuse)
-          if (accepted.length !== 1 || used.size !== 1 || accepted[0].rep.model_name !== r.model_id) {
-            deferred.push(['measurement_unapproved', '']); out.push(`not exactly one approved report for ${r.model_id} (CAN'T CERTIFY measurement_unapproved)`);
-          } else {
-            acceptedRep = accepted[0].rep; approvedTd.set(String(acceptedRep.signing_address).toLowerCase(), accepted[0].td);
-          }
-          attMode = 'live';
-          return `TDX checked in your browser: ${out.join('; ')}. ${gpu}`;
-        });
-      } else {
-        await start('attestation');
-        attMode = cfg.recorded ? 'recorded' : 'none';
-        await onStep('attestation', cfg.recorded ? 'info' : 'skip', cfg.recorded ? `recorded by fuin verify, not checked here: ${cfg.recorded}` : 'not checked here: the Intel TDX verifier did not load or the certificate has no quote. Run fuin verify.');
+      // ---- Network checks: independent groups run concurrently; outcomes merge in canonical order
+      // so REFUSED strictly beats CANT_CERTIFY and step states stay accurate. ----
+      if (root.DcapReady && !root.Dcap) {
+        await onStep('attestation', 'running', 'loading the Intel TDX verifier…');
+        try { await root.DcapReady; } catch { /* falls back below */ }
       }
-      // the serving container, traced live from NEAR's attested deployment log when the model quote was checked here
-      const rep0 = acceptedRep, tdModel = rep0 && approvedTd.get(String(rep0.signing_address).toLowerCase());
-      if (attMode === 'live' && tdModel) {
-        await start('trace');
-        try {
-          const tr = await traceDeployment(rep0, r.preflight_nonce, tdModel, cfg); traceMode = 'live';
-          await pass(`compose-manager log (quote ${tr.status}) → ${tr.repo}: ` + tr.services.slice(0, 2).map((x) => `${x.service} @${x.tag} ${x.file} image …${x.image.slice(-12)} weights ${x.weights.split('/').pop()}`
-            + (x.adapter ? ` + LoRA adapter ${x.adapter.weights || x.adapter.path}${x.adapter.revision ? ' rev ' + x.adapter.revision.slice(0, 10) : ''}` : '')
-            + (x.loras.length ? ` (same instance also serves LoRA adapters under other names: ${x.loras.join(', ')})` : '')).join('; ')
-            + (tr.services.length > 2 ? ` (+${tr.services.length - 2} more replicas)` : ''));
-        } catch (e) {
-          if (e instanceof Untraced) { deferred.push(['deployment_untraced', e.message]); await onStep('trace', 'fail', 'deployment_untraced'); }
-          else if (e instanceof Unavailable) { deferred.push(['evidence_unavailable', e.message]); await onStep('trace', 'skip', 'unavailable: ' + e.message); }
-          else throw e;
-        }
-      } else await onStep('trace', cfg.recorded ? 'info' : 'skip', cfg.recorded ? 'recorded by fuin verify, not checked here' : 'not checked here: needs the model quote checked first. Run fuin verify.');
 
-      const reg = cert.registry, url = cfg.rpc; let rec = null;
-      await online('registry', async () => {
-        req(reg.network === cfg.registry.network && reg.account === cfg.registry.account && reg.code_hash === cfg.registry.code_hash, 'registry_mismatch');
-        const acct = await rpc(url, 'query', { request_type: 'view_account', finality: 'final', account_id: reg.account });
-        req(acct.code_hash === cfg.registry.code_hash, 'registry_mismatch');
-        const got = await viewCall(url, reg.account, 'get_benchmark', { owner: reg.owner, benchmark_id: b.id });
-        req(got && got.root === b.root && got.n === n && got.policy_hash === b.policy_hash && jcs(got.models) === jcs(b.models) && got.seal_height === b.seal_height, 'record_mismatch');
-        const mine = got.runs.filter((x) => x.model_id === r.model_id && x.run_index === r.run_index);
-        req(mine.length === 1 && mine[0].run_root === r.run_root && mine[0].total_score === r.total_score && mine[0].commit_height === r.commit_height, 'record_mismatch');
-        req(got.close_height === a.close_height, 'record_mismatch');
-        // the signed transactions' own arguments, not only the contract's state (its code isn't built reproducibly)
-        const signed = { seal: { benchmark_id: b.id, root: b.root, n, policy_hash: b.policy_hash, models: b.models },
-          commit_run: { benchmark_id: b.id, model_id: r.model_id, run_root: r.run_root, total_score: r.total_score }, close_round: { benchmark_id: b.id } };
-        for (const [tx, m, h] of [[b.seal_tx, 'seal', b.seal_height], [r.commit_tx, 'commit_run', r.commit_height], [a.close_tx, 'close_round', a.close_height]]) {
-          const rc = await txReceipt(url, tx, reg.owner, reg.account, m);
-          req(rc && rc.height === h && jcs(rc.args) === jcs(signed[m]), 'record_mismatch');
+      const runGroup = async (fn) => {
+        const gd = [];
+        try {
+          await fn(gd);
+          return { refused: null, cant: null, deferred: gd };
+        } catch (e) {
+          if (e instanceof Refused) return { refused: e, cant: null, deferred: gd };
+          if (e instanceof CantCertify) return { refused: null, cant: e, deferred: gd };
+          return { refused: new Refused('certificate_invalid', String(e && e.message).slice(0, 120)), cant: null, deferred: gd };
         }
-        req(got.seal_height < r.commit_height && r.commit_height < got.close_height, 'commit_order_invalid');
-        const sealHdr = await block(url, b.seal_height);  // the hash a v2 template binds every request nonce to
-        req(sealHdr && sealHdr.hash === b.seal_block_hash, 'record_mismatch');
-        const keys = (await rpc(url, 'query', { request_type: 'view_access_key_list', finality: 'final', account_id: reg.account })).keys.length;
-        rec = got;
-        return `seal ${b.seal_height} < commit ${r.commit_height} < close ${a.close_height} on ${reg.account}; signed seal and commit arguments match; ${keys === 0 ? 'locked (0 access keys)' : keys + ' access key(s): code replaceable'}`;
-      });
-      await online('sample', async () => {
-        if (!rec) throw new Unavailable('registry unavailable');
-        const closeHdr = await block(url, a.close_height);
-        req(closeHdr && closeHdr.hash === a.close_block_hash, 'audit_sample_mismatch');
-        const runs = rec.runs.map((x) => ({ model_id: x.model_id, run_index: x.run_index, run_root: x.run_root, total_score: x.total_score }))
-          .sort((p, q) => (p.model_id < q.model_id ? -1 : p.model_id > q.model_id ? 1 : p.run_index - q.run_index));
-        req(jcs(runs) === jcs(a.round_runs), 'audit_sample_mismatch');
-        if (tr) return `closed at ${a.close_height} with ${runs.length} runs; no sample: a TEE-scored round reveals nothing`;
-        const thr = a.close_height + 2, fin = (await block(url, null)).height;
-        let seedHdr = null;
-        for (let h = thr; h <= fin && !seedHdr; h++) { const x = await block(url, h); if (x) seedHdr = x; }
-        req(seedHdr && seedHdr.prev_height < thr && seedHdr.height === a.seed_height && seedHdr.hash === a.seed_block_hash, 'audit_sample_mismatch');
-        const ctx = { network: reg.network, registry: reg.account, owner: rec.owner, benchmark_id: rec.benchmark_id, benchmark_root: rec.root,
-          policy_hash: rec.policy_hash, close_height: rec.close_height, close_block_hash: closeHdr.hash, runs };
-        const seed = await sha256(enc.encode('fuin-audit-v1'), b58decode(seedHdr.hash), await sha256(enc.encode(jcs(ctx))));
-        const derived = await sampleIndices(seed, n, k);
-        req(hex(seed) === a.seed && jcs(derived) === jcs(a.indices), 'audit_sample_mismatch');
-        req(jcs(rv) === jcs(derived), 'reveal_mismatch');
-        return `seed block ${seedHdr.height} (first final block ≥ close+2) re-derives the ${k} audited items`;
-      });
-      if (teeInfo && !root.Dcap) await onStep('tee', 'skip', 'record matches the certificate, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.');
-      else if (teeInfo) {
-        await start('tee');
+      };
+
+      const attestAndTraceGroup = async (gd) => {
+        const gpu = cfg.recorded ? 'GPU (NVIDIA NRAS): recorded by fuin verify, not checked here'
+          : 'GPU (NVIDIA NRAS blocks browsers): not checked here; run fuin verify';
+        const approvedTd = new Map();
+        const reps = r.model_report.model_attestations.filter((x) => used.has(String(x.signing_address).toLowerCase()));
+        let acceptedRep = null;
+        if (root.Dcap && reps.length && reps.every((x) => x.intel_quote)) {
+          await onStep('attestation', 'running', '');
+          try {
+            const out = [], accepted = [];
+            for (const rep of reps) {
+              const res = await tdxVerify(unhex(rep.intel_quote), rep.intel_quote, cfg, 'attestation_invalid');
+              req(res.status !== 'Revoked', 'tcb_revoked');
+              const td = res.report.TD10 || res.report.TD15; req(!!td, 'attestation_invalid');
+              const signer = String(rep.signing_address).toLowerCase().replace(/^0x/, '');
+              req(td.report_data === signer.padEnd(64, '0') + r.preflight_nonce && rep.request_nonce === r.preflight_nonce, 'attestation_invalid');
+              req((parseInt(td.td_attributes.slice(0, 2), 16) & 1) === 0, 'attestation_invalid');
+              const compose = rep.info.tcb_info.app_compose, ch = hex(await sha256(enc.encode(compose)));
+              req(td.mr_config_id === '01' + ch + '00'.repeat(15), 'attestation_invalid');
+              let rt = new Uint8Array(48);
+              for (const ev of rep.event_log) {
+                if (ev.imr !== 3) continue;
+                const le = new Uint8Array(4); new DataView(le.buffer).setUint32(0, ev.event_type, true);
+                const d = new Uint8Array(await crypto.subtle.digest('SHA-384', concat([le, enc.encode(':' + ev.event + ':'), unhex(ev.event_payload)])));
+                if (ev.digest) req(hex(d) === String(ev.digest).toLowerCase(), 'attestation_invalid');
+                rt = new Uint8Array(await crypto.subtle.digest('SHA-384', concat([rt, d])));
+              }
+              req(hex(rt) === td.rt_mr3, 'attestation_invalid');
+              const entry = (cfg.attestationPolicy.models[rep.model_name] || {})[ch];
+              const osOk = !!entry && rep.info.os_image_hash === entry.os_image_hash
+                && entry.os_measurements.some((m) => ['mr_td', 'rt_mr0', 'rt_mr1', 'rt_mr2'].every((k) => m[k] === td[k]));
+              if (!osOk) {
+                out.push(`${rep.model_name}: quote ${res.status} but ${entry ? 'its OS measurements (MRTD, RTMR0-2) are' : `configuration ${ch.slice(0, 10)}… is`} not approved in ${cfg.attestationPolicy.version}`); continue;
+              }
+              accepted.push({ rep, td });
+              out.push(`quote ${res.status}${res.advisory_ids && res.advisory_ids.length ? ' (advisories ' + res.advisory_ids.join(',') + ')' : ''}, signer+nonce bound, debug off, MRCONFIGID and RTMR3 match, compose ${ch.slice(0, 10)}… and OS ${td.mr_td.slice(0, 10)}… approved by ${cfg.attestationPolicy.version}`);
+            }
+            if (accepted.length !== 1 || used.size !== 1 || accepted[0].rep.model_name !== r.model_id) {
+              gd.push(['measurement_unapproved', '']); out.push(`not exactly one approved report for ${r.model_id} (CAN'T CERTIFY measurement_unapproved)`);
+            } else {
+              acceptedRep = accepted[0].rep; approvedTd.set(String(acceptedRep.signing_address).toLowerCase(), accepted[0].td);
+            }
+            attMode = 'live';
+            await onStep('attestation', 'pass', `TDX checked in your browser: ${out.join('; ')}. ${gpu}`);
+          } catch (e) {
+            if (e instanceof Unavailable) { gd.push(['evidence_unavailable', e.message]); await onStep('attestation', 'skip', 'unavailable: ' + e.message); }
+            else { await onStep('attestation', 'fail', (e.code || 'attestation_invalid') + (e.where ? ` (${e.where})` : '')); throw e; }
+          }
+        } else {
+          await onStep('attestation', 'running', '');
+          attMode = cfg.recorded ? 'recorded' : 'none';
+          await onStep('attestation', cfg.recorded ? 'info' : 'skip', cfg.recorded ? `recorded by fuin verify, not checked here: ${cfg.recorded}` : 'not checked here: the Intel TDX verifier did not load or the certificate has no quote. Run fuin verify.');
+        }
+        const rep0 = acceptedRep, tdModel = rep0 && approvedTd.get(String(rep0.signing_address).toLowerCase());
+        if (attMode === 'live' && tdModel) {
+          await onStep('trace', 'running', '');
+          try {
+            const trRes = await traceDeployment(rep0, r.preflight_nonce, tdModel, cfg); traceMode = 'live';
+            await onStep('trace', 'pass', `compose-manager log (quote ${trRes.status}) → ${trRes.repo}: ` + trRes.services.slice(0, 2).map((x) => `${x.service} @${x.tag} ${x.file} image …${x.image.slice(-12)} weights ${x.weights.split('/').pop()}`
+              + (x.adapter ? ` + LoRA adapter ${x.adapter.weights || x.adapter.path}${x.adapter.revision ? ' rev ' + x.adapter.revision.slice(0, 10) : ''}` : '')
+              + (x.loras.length ? ` (same instance also serves LoRA adapters under other names: ${x.loras.join(', ')})` : '')).join('; ')
+              + (trRes.services.length > 2 ? ` (+${trRes.services.length - 2} more replicas)` : ''));
+          } catch (e) {
+            if (e instanceof Untraced) { gd.push(['deployment_untraced', e.message]); await onStep('trace', 'fail', 'deployment_untraced'); }
+            else if (e instanceof Unavailable) { gd.push(['evidence_unavailable', e.message]); await onStep('trace', 'skip', 'unavailable: ' + e.message); }
+            else { await onStep('trace', 'fail', (e.code || 'attestation_invalid') + (e.where ? ` (${e.where})` : '')); throw e; }
+          }
+        } else {
+          await onStep('trace', cfg.recorded ? 'info' : 'skip', cfg.recorded ? 'recorded by fuin verify, not checked here' : 'not checked here: needs the model quote checked first. Run fuin verify.');
+        }
+      };
+
+      const registryAndSampleGroup = async (gd) => {
+        const reg = cert.registry, url = cfg.rpc;
+        let rec = null, closeBlockHash = null;
+        await onStep('registry', 'running', '');
+        try {
+          req(reg.network === cfg.registry.network && reg.account === cfg.registry.account && reg.code_hash === cfg.registry.code_hash, 'registry_mismatch');
+          const signed = { seal: { benchmark_id: b.id, root: b.root, n, policy_hash: b.policy_hash, models: b.models },
+            commit_run: { benchmark_id: b.id, model_id: r.model_id, run_root: r.run_root, total_score: r.total_score }, close_round: { benchmark_id: b.id } };
+          const thr = a.close_height + 2;
+          const [acct, got, rcSeal, rcCommit, rcClose, keysRes, finHdr, seedHdrPre] = await Promise.all([
+            rpc(url, 'query', { request_type: 'view_account', finality: 'final', account_id: reg.account }),
+            viewCall(url, reg.account, 'get_benchmark', { owner: reg.owner, benchmark_id: b.id }),
+            txReceipt(url, b.seal_tx, reg.owner, reg.account, 'seal'),
+            txReceipt(url, r.commit_tx, reg.owner, reg.account, 'commit_run'),
+            txReceipt(url, a.close_tx, reg.owner, reg.account, 'close_round'),
+            rpc(url, 'query', { request_type: 'view_access_key_list', finality: 'final', account_id: reg.account }),
+            !tr ? block(url, null) : Promise.resolve(null),
+            !tr && a.seed_height >= thr ? block(url, a.seed_height) : Promise.resolve(null),
+          ]);
+          req(acct.code_hash === cfg.registry.code_hash, 'registry_mismatch');
+          req(got && got.root === b.root && got.n === n && got.policy_hash === b.policy_hash && jcs(got.models) === jcs(b.models) && got.seal_height === b.seal_height, 'record_mismatch');
+          const mine = got.runs.filter((x) => x.model_id === r.model_id && x.run_index === r.run_index);
+          req(mine.length === 1 && mine[0].run_root === r.run_root && mine[0].total_score === r.total_score && mine[0].commit_height === r.commit_height, 'record_mismatch');
+          req(got.close_height === a.close_height, 'record_mismatch');
+          for (const [rc, m, h] of [[rcSeal, 'seal', b.seal_height], [rcCommit, 'commit_run', r.commit_height], [rcClose, 'close_round', a.close_height]]) {
+            req(rc && rc.height === h && jcs(rc.args) === jcs(signed[m]), 'record_mismatch');
+          }
+          req(got.seal_height < r.commit_height && r.commit_height < got.close_height, 'commit_order_invalid');
+          const sealHash = rcSeal.blockHash || (await block(url, b.seal_height) || {}).hash;
+          req(sealHash === b.seal_block_hash, 'record_mismatch');
+          closeBlockHash = rcClose.blockHash || null;
+          const keys = keysRes.keys.length;
+          rec = got;
+          await onStep('registry', 'pass', `seal ${b.seal_height} < commit ${r.commit_height} < close ${a.close_height} on ${reg.account}; signed seal and commit arguments match; ${keys === 0 ? 'locked (0 access keys)' : keys + ' access key(s): code replaceable'}`);
+
+          await onStep('sample', 'running', '');
+          try {
+            const closeHash = closeBlockHash || (await block(url, a.close_height) || {}).hash;
+            req(closeHash === a.close_block_hash, 'audit_sample_mismatch');
+            const runs = rec.runs.map((x) => ({ model_id: x.model_id, run_index: x.run_index, run_root: x.run_root, total_score: x.total_score }))
+              .sort((p, q) => (p.model_id < q.model_id ? -1 : p.model_id > q.model_id ? 1 : p.run_index - q.run_index));
+            req(jcs(runs) === jcs(a.round_runs), 'audit_sample_mismatch');
+            if (tr) {
+              await onStep('sample', 'pass', `closed at ${a.close_height} with ${runs.length} runs; no sample: a TEE-scored round reveals nothing`);
+              return;
+            }
+            const fin = finHdr.height;
+            if (fin < thr) throw new Unavailable('seed block not final yet');
+            req(a.seed_height >= thr, 'audit_sample_mismatch');
+            const seedHdr = seedHdrPre;
+            req(seedHdr && seedHdr.prev_height < thr && seedHdr.height === a.seed_height && seedHdr.hash === a.seed_block_hash && seedHdr.height <= fin, 'audit_sample_mismatch');
+            const ctx = { network: reg.network, registry: reg.account, owner: rec.owner, benchmark_id: rec.benchmark_id, benchmark_root: rec.root,
+              policy_hash: rec.policy_hash, close_height: rec.close_height, close_block_hash: closeHash, runs };
+            const seed = await sha256(enc.encode('fuin-audit-v1'), b58decode(seedHdr.hash), await sha256(enc.encode(jcs(ctx))));
+            const derived = await sampleIndices(seed, n, k);
+            req(hex(seed) === a.seed && jcs(derived) === jcs(a.indices), 'audit_sample_mismatch');
+            req(jcs(rv) === jcs(derived), 'reveal_mismatch');
+            await onStep('sample', 'pass', `seed block ${seedHdr.height} (first final block ≥ close+2) re-derives the ${k} audited items`);
+          } catch (e) {
+            if (e instanceof Unavailable) { gd.push(['evidence_unavailable', e.message]); await onStep('sample', 'skip', 'unavailable: ' + e.message); }
+            else { await onStep('sample', 'fail', (e.code || 'audit_sample_mismatch') + (e.where ? ` (${e.where})` : '')); throw e; }
+          }
+        } catch (e) {
+          if (e instanceof Unavailable) {
+            gd.push(['evidence_unavailable', e.message]);
+            await onStep('registry', 'skip', 'unavailable: ' + e.message);
+            await onStep('sample', 'skip', 'unavailable: registry unavailable');
+          } else {
+            if (!rec) await onStep('registry', 'fail', (e.code || 'record_mismatch') + (e.where ? ` (${e.where})` : ''));
+            throw e;
+          }
+        }
+      };
+
+      const teeGroup = async (gd) => {
+        if (!teeInfo) return;
+        if (!root.Dcap) { await onStep('tee', 'skip', 'record matches the certificate, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.'); return; }
+        await onStep('tee', 'running', '');
         try {
           const detail = await teeRemote(teeEv, cert, cfg); teeMode = 'live';
           const u = teeInfo.unreadable, lost = u == null ? '' : `; ${u} unreadable answer${u === 1 ? '' : 's'} (counted inside the TEE)`;
-          await pass(`all ${n} items rebuilt and re-scored inside an OutLayer TDX enclave by scorer ${teeInfo.pin.slice(0, 12)}… (task ${teeInfo.task}): total ${r.total_score}/${n} and both roots match${lost}; ${detail}`);
+          await onStep('tee', 'pass', `all ${n} items rebuilt and re-scored inside an OutLayer TDX enclave by scorer ${teeInfo.pin.slice(0, 12)}… (task ${teeInfo.task}): total ${r.total_score}/${n} and both roots match${lost}; ${detail}`);
         } catch (e) {
-          if (e instanceof TeeUnapproved) { deferred.push(['tee_unapproved', "OutLayer worker measurements not approved at the execution's block, or legacy format"]); await onStep('tee', 'fail', 'tee_unapproved'); }
-          else if (e instanceof Unavailable) { deferred.push(['evidence_unavailable', e.message]); await onStep('tee', 'skip', 'unavailable: ' + e.message); }
-          else throw e;
+          if (e instanceof TeeUnapproved) { gd.push(['tee_unapproved', "OutLayer worker measurements not approved at the execution's block, or legacy format"]); await onStep('tee', 'fail', 'tee_unapproved'); }
+          else if (e instanceof Unavailable) { gd.push(['evidence_unavailable', e.message]); await onStep('tee', 'skip', 'unavailable: ' + e.message); }
+          else { await onStep('tee', 'fail', (e.code || 'tee_score_invalid') + (e.where ? ` (${e.where})` : '')); throw e; }
         }
-      }
-      if (askedInfo && !root.Dcap) await onStep('asked', 'skip', 'aggregate matches the run, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.');
-      else if (askedInfo && checkInfo) {
-        await start('asked');
+      };
+
+      const askedGroup = async (gd) => {
+        if (!askedInfo) return;
+        if (!root.Dcap) { await onStep('asked', 'skip', 'aggregate matches the run, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.'); return; }
+        if (!checkInfo) return;
+        await onStep('asked', 'running', '');
         try {
-          const detail = await teeRemote(askedEv, cert, cfg); await teeRemote(checkEv, cert, cfg);
-          const lock = await askedLock(cert, cfg), rt = askedInfo.retried, u = askedInfo.unreadable;
-          teeMode = 'live';  // the aggregate is this round's TEE score
-          await pass(`all ${n} answers asked once inside an OutLayer TDX enclave by asker ${askedInfo.pin.slice(0, 12)}… in ${askedInfo.project} (aggregate task ${askedInfo.task}): `
+          const [detail, , lock] = await Promise.all([teeRemote(askedEv, cert, cfg), teeRemote(checkEv, cert, cfg), askedLock(cert, cfg)]);
+          const rt = askedInfo.retried, u = askedInfo.unreadable;
+          teeMode = 'live';
+          await onStep('asked', 'pass', `all ${n} answers asked once inside an OutLayer TDX enclave by asker ${askedInfo.pin.slice(0, 12)}… in ${askedInfo.project} (aggregate task ${askedInfo.task}): `
             + `total ${r.total_score}/${n} and both roots match; ${rt} retried ask${rt === 1 ? '' : 's'} (no answer had left the enclave); `
             + `every request rebuilt with the seal block's hash by scorer ${checkInfo.pin.slice(0, 12)}… (task ${checkInfo.task}) equals the signed one, so every ask came after the seal`
             + (u == null ? '' : `; ${u} unreadable answer${u === 1 ? '' : 's'}`) + `; ${lock}; ${detail}`);
         } catch (e) {
-          if (e instanceof TeeUnapproved) { deferred.push(['tee_unapproved', "OutLayer worker measurements not approved at the aggregate's block, or legacy format"]); await onStep('asked', 'fail', 'tee_unapproved'); }
-          else if (e instanceof Unavailable) { deferred.push(['evidence_unavailable', e.message]); await onStep('asked', 'skip', 'unavailable: ' + e.message); }
-          else throw e;
+          if (e instanceof TeeUnapproved) { gd.push(['tee_unapproved', "OutLayer worker measurements not approved at the aggregate's block, or legacy format"]); await onStep('asked', 'fail', 'tee_unapproved'); }
+          else if (e instanceof Unavailable) { gd.push(['evidence_unavailable', e.message]); await onStep('asked', 'skip', 'unavailable: ' + e.message); }
+          else { await onStep('asked', 'fail', (e.code || 'tee_asked_mismatch') + (e.where ? ` (${e.where})` : '')); throw e; }
         }
-      }
-      if (groundInfo && !root.Dcap) await onStep('ground', 'skip', 'record matches the sealed root, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.');
-      else if (groundInfo) {
-        await start('ground');
+      };
+
+      const groundGroup = async (gd) => {
+        if (!groundInfo) return;
+        if (!root.Dcap) { await onStep('ground', 'skip', 'record matches the sealed root, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.'); return; }
+        await onStep('ground', 'running', '');
         try {
           const detail = await teeRemote(groundEv, cert, cfg), f = groundInfo.flagged; groundMode = 'live';
-          await pass(`${n - f.length}/${n} answer keys appear in their cited line of near/docs at ${groundInfo.commit.slice(0, 8)}, checked inside an OutLayer TDX enclave by build ${groundInfo.pin.slice(0, 12)}… (task ${groundInfo.task})`
+          await onStep('ground', 'pass', `${n - f.length}/${n} answer keys appear in their cited line of near/docs at ${groundInfo.commit.slice(0, 8)}, checked inside an OutLayer TDX enclave by build ${groundInfo.pin.slice(0, 12)}… (task ${groundInfo.task})`
             + (f.length ? `; ${f.length} flagged, not checked (a derived answer or a broader alternative): item${f.length === 1 ? '' : 's'} ${f.join(', ')}` : '') + `; ${detail}`);
         } catch (e) {
-          if (e instanceof TeeUnapproved) { deferred.push(['tee_unapproved', "OutLayer worker measurements not approved at the grounding's block, or legacy format"]); await onStep('ground', 'fail', 'tee_unapproved'); }
-          else if (e instanceof Unavailable) { deferred.push(['evidence_unavailable', e.message]); await onStep('ground', 'skip', 'unavailable: ' + e.message); }
-          else throw e;
+          if (e instanceof TeeUnapproved) { gd.push(['tee_unapproved', "OutLayer worker measurements not approved at the grounding's block, or legacy format"]); await onStep('ground', 'fail', 'tee_unapproved'); }
+          else if (e instanceof Unavailable) { gd.push(['evidence_unavailable', e.message]); await onStep('ground', 'skip', 'unavailable: ' + e.message); }
+          else { await onStep('ground', 'fail', (e.code || 'tee_ground_mismatch') + (e.where ? ` (${e.where})` : '')); throw e; }
         }
-      }
+      };
+
+      const groupResults = await Promise.all([
+        runGroup(attestAndTraceGroup),
+        runGroup(registryAndSampleGroup),
+        runGroup(teeGroup),
+        runGroup(askedGroup),
+        runGroup(groundGroup),
+      ]);
+      // Strict precedence: any REFUSED beats any CANT_CERTIFY/deferred, merged in canonical group order.
+      for (const g of groupResults) if (g.refused) return { outcome: 'REFUSED', code: g.refused.code, where: g.refused.where };
+      for (const g of groupResults) if (g.cant) return { outcome: 'CANT_CERTIFY', code: g.cant.code };
+      for (const g of groupResults) deferred.push(...g.deferred);
     } catch (e) {
       if (e instanceof Refused) { await onStep(step, 'fail', e.code + (e.where ? ` (${e.where})` : '')); return { outcome: 'REFUSED', code: e.code, where: e.where }; }
       if (e instanceof CantCertify) { await onStep(step, 'fail', e.code); return { outcome: 'CANT_CERTIFY', code: e.code }; }
@@ -774,7 +1028,6 @@
     if (deferred.length) return { outcome: 'CANT_CERTIFY', code: deferred[0][0], detail: deferred[0][1] };
     const n = cert.benchmark.n, au = auditSize(n);
     if (attMode === 'none') return { outcome: 'PARTIAL', code: 'attestation not checked', attestation: attMode };
-    // a zero-reveal round's only score check is its TEE score: without it here, nothing about the scores was checked
     if (zeroReveal && teeMode !== 'live') return { outcome: 'PARTIAL', code: 'TEE score not checked in this browser', attestation: attMode, tee: teeMode };
     if (!cfg.recorded) return { outcome: 'PARTIAL', code: traceMode === 'live' ? 'GPU not checked in a browser' : 'GPU and deployment trace not checked in a browser', attestation: attMode, gpu: 'not checked', trace: traceMode };
     const tee = `every item rebuilt and re-scored inside an OutLayer TDX enclave (checked here)`;
@@ -787,5 +1040,12 @@
     return { outcome: 'VERIFIED', attestation: attMode, gpu: 'recorded', tee: teeMode, ground: groundMode, trace: traceMode, scope };
   }
 
-  root.FuinVerify = { verify, servedAs, sealedNumberOk, jcs, auditSize, scoreText, scoreResponse, sha256, hex, b64 };
+  function resetCaches() {
+    COLLATERAL.clear(); COLLATERAL_INFLIGHT.clear();
+    COMPOSE_BYTES.clear(); COMPOSE_INFLIGHT.clear(); COMPOSE_YAML.clear();
+    RPC_CACHE.clear(); RPC_INFLIGHT.clear(); RPC_DEPRECATED_UNTIL.clear();
+    rpcNextAt = 0; rpcCooldownUntil = 0; rpcCurInterval = RPC_MIN_INTERVAL;
+  }
+
+  root.FuinVerify = { verify, servedAs, sealedNumberOk, jcs, auditSize, scoreText, scoreResponse, sha256, hex, b64, parseQuoteKey, resetCaches };
 })(typeof window !== 'undefined' ? window : globalThis);
