@@ -173,15 +173,34 @@
   // ---- NEAR RPC ----
   // Finalized transactions and blocks fetched by height or hash never change, so one page visit asks for each once.
   // Answers at `final` finality (the registry record, the account's keys, the chain head) are reused for a minute.
-  // In-flight deduplication prevents parallel stages from issuing the same RPC twice; adaptive 429 cooldown keeps
-  // bursts under public archival rate limits.
-  const RPC_CACHE = new Map(), RPC_INFLIGHT = new Map(), RPC_DEPRECATED_UNTIL = new Map(), FINAL_TTL_MS = 60000;
-  let RPC_FALLBACK = [], RPC_ATTEMPTS = 10, RPC_RETRY_MS = 600;
-  let rpcNextAt = 0, rpcCooldownUntil = 0, rpcCurInterval = 180;
-  const RPC_MIN_INTERVAL = 180;
+  // In-flight deduplication prevents parallel stages from issuing the same RPC twice; throttling or dropped requests
+  // retry the configured archival endpoint itself with backoff (honoring Retry-After when sent).
+  const RPC_CACHE = new Map(), RPC_INFLIGHT = new Map(), FINAL_TTL_MS = 60000;
+  const DEFAULT_RPC_SLEEP = (ms) => new Promise((s) => setTimeout(s, ms));
+  let RPC_ATTEMPTS = 10, RPC_RETRY_MS = 600;
+  let RPC_SLEEP = DEFAULT_RPC_SLEEP, RPC_CUSTOM_SLEEP = false;
+  let rpcNextAt = 0, rpcCooldownUntil = 0, rpcCurInterval = 50;
+  const RPC_MIN_INTERVAL = 50;
+
+  function configureRpc(opts = {}) {
+    RPC_ATTEMPTS = opts.rpcAttempts ?? 10;
+    RPC_RETRY_MS = opts.rpcRetryMs ?? 600;
+    RPC_CUSTOM_SLEEP = typeof opts.rpcSleep === 'function';
+    RPC_SLEEP = RPC_CUSTOM_SLEEP ? opts.rpcSleep : DEFAULT_RPC_SLEEP;
+  }
+
+  function retryAfterMs(r) {
+    const raw = r && r.headers && (typeof r.headers.get === 'function' ? r.headers.get('retry-after') : (r.headers['retry-after'] ?? r.headers['Retry-After']));
+    if (raw == null) return 0;
+    const s = String(raw).trim();
+    if (!s) return 0;
+    if (/^\d+$/.test(s)) return Number(s) * 1000;
+    const ts = Date.parse(s);
+    return Number.isFinite(ts) ? Math.max(0, ts - Date.now()) : 0;
+  }
 
   async function paceRpc(url) {
-    if (RPC_ATTEMPTS <= 2 || /127\.0\.0\.1|localhost/.test(url)) return;
+    if (RPC_CUSTOM_SLEEP || RPC_RETRY_MS <= 0 || RPC_ATTEMPTS <= 2 || /127\.0\.0\.1|localhost/.test(url)) return;
     while (true) {
       const now = Date.now();
       const ready = Math.max(rpcNextAt, rpcCooldownUntil);
@@ -189,10 +208,11 @@
         rpcNextAt = now + rpcCurInterval;
         return;
       }
-      await new Promise((s) => setTimeout(s, ready - now));
+      await RPC_SLEEP(ready - now);
     }
   }
   function noteRpc429(waitMs) {
+    if (RPC_CUSTOM_SLEEP || RPC_RETRY_MS <= 0) return;
     rpcCurInterval = Math.min(Math.max(rpcCurInterval * 1.6, 1300), 2500);
     rpcCooldownUntil = Math.max(rpcCooldownUntil, Date.now() + Math.min(Math.max(waitMs, 4000), 15000));
   }
@@ -201,44 +221,42 @@
   }
 
   async function rpcFetch(url, method, params) {
-    const allUrls = [url, ...RPC_FALLBACK.filter((u) => u !== url)];
     let last;
     for (let a = 0; a < RPC_ATTEMPTS; a++) {
-      const now = Date.now();
-      const liveUrls = allUrls.filter((u) => (RPC_DEPRECATED_UNTIL.get(u) || 0) <= now);
-      const urls = liveUrls.length ? liveUrls : allUrls;
-      const target = urls[a % urls.length];
-      let wait = RPC_RETRY_MS * (a + 1);
+      let wait = RPC_RETRY_MS > 0 ? Math.min(RPC_RETRY_MS * 2 ** a, 30000) : 0;
       try {
-        await paceRpc(target);
-        const r = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'fuin', method, params }) });
-        if ([429, 502, 503, 504].includes(r.status)) {
-          let txt = ''; try { txt = await r.text(); } catch { /* ignore */ }
-          if (/DEPRECATED/i.test(txt)) {
-            RPC_DEPRECATED_UNTIL.set(target, Date.now() + 300000);
-            wait = urls.length > 1 ? 200 : wait;
-          } else {
-            if (r.status === 429) {
-              const ra = Number(r.headers.get('retry-after')) || 0;
-              wait = Math.max(Math.min(1000 * 2 ** a, 30000), ra > 0 ? Math.min(1000 * ra, 30000) : 0);
-              noteRpc429(wait);
-            }
+        await paceRpc(url);
+        const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'fuin', method, params }) });
+        if (r.status === 429 || r.status >= 500) {
+          const ra = RPC_RETRY_MS > 0 ? retryAfterMs(r) : 0;
+          if (r.status === 429) {
+            wait = RPC_RETRY_MS > 0 ? Math.min(Math.max(Math.min(1000 * 2 ** a, 30000), ra), 60000) : 0;
+            noteRpc429(wait);
+          } else if (ra > 0) {
+            wait = Math.min(Math.max(wait, ra), 60000);
           }
           throw new Error('HTTP ' + r.status);
         }
         const d = await r.json();
+        if (!d || typeof d !== 'object' || (!('error' in d) && !('result' in d))) {
+          throw new Error('unexpected RPC response (HTTP ' + r.status + ')');
+        }
         if (d.error) {
           const s = JSON.stringify(d.error);
           const transient = d.error.code === -429 || /DEPRECATED|TOO_MANY_REQUESTS/i.test(s);
-          if (/DEPRECATED/i.test(s)) { RPC_DEPRECATED_UNTIL.set(target, Date.now() + 300000); wait = urls.length > 1 ? 200 : wait; }
-          else if (transient) noteRpc429(wait);
+          if (transient) {
+            if (d.error.code === -429 || /TOO_MANY_REQUESTS/i.test(s)) {
+              wait = RPC_RETRY_MS > 0 ? Math.min(1000 * 2 ** a, 30000) : 0;
+              noteRpc429(wait);
+            }
+          }
           const e = new Error(s.slice(0, 300)); e.rpc = !transient; throw e;
         }
         noteRpcOk();
         return d.result;
-      } catch (e) { if (e.rpc) throw e; last = e; if (a < RPC_ATTEMPTS - 1 && wait > 0) await new Promise((s) => setTimeout(s, wait)); }
+      } catch (e) { if (e.rpc) throw e; last = e; if (a < RPC_ATTEMPTS - 1 && wait > 0) await RPC_SLEEP(wait); }
     }
-    throw new Unavailable(`${method}: ${last && last.message}`);
+    throw new Unavailable(`${method}: ${last && last.message} (set FUIN_TESTNET_RPC on the CLI to retry elsewhere)`);
   }
 
   async function rpc(url, method, params) {
@@ -675,9 +693,7 @@
   /* verify(cert, cfg, onStep) → {outcome, code, detail, steps}. cfg: {supported, attested, registry, rpc, pccs, attestationPolicy, tee, recorded?}.
    * onStep(id, state, detail) with state in running|pass|fail|skip|info, for the UI. */
   async function verify(cert, cfg, onStep = () => {}) {
-    RPC_FALLBACK = cfg.rpcFallback || [];
-    RPC_ATTEMPTS = cfg.rpcAttempts ?? 10;
-    RPC_RETRY_MS = cfg.rpcRetryMs ?? 600;
+    configureRpc(cfg);
     const S = cfg.supported, deferred = [];
     let attMode = 'none';  // live: TDX checked here · recorded: shown from fuin verify · none: not checked
     let teeMode = 'none', groundMode = 'none', zeroReveal = false;  // teeMode live: the TEE score's OutLayer record checked here
@@ -1043,9 +1059,10 @@
   function resetCaches() {
     COLLATERAL.clear(); COLLATERAL_INFLIGHT.clear();
     COMPOSE_BYTES.clear(); COMPOSE_INFLIGHT.clear(); COMPOSE_YAML.clear();
-    RPC_CACHE.clear(); RPC_INFLIGHT.clear(); RPC_DEPRECATED_UNTIL.clear();
+    RPC_CACHE.clear(); RPC_INFLIGHT.clear();
     rpcNextAt = 0; rpcCooldownUntil = 0; rpcCurInterval = RPC_MIN_INTERVAL;
+    configureRpc({});
   }
 
-  root.FuinVerify = { verify, servedAs, sealedNumberOk, jcs, auditSize, scoreText, scoreResponse, sha256, hex, b64, parseQuoteKey, resetCaches };
+  root.FuinVerify = { verify, rpc, configureRpc, servedAs, sealedNumberOk, jcs, auditSize, scoreText, scoreResponse, sha256, hex, b64, parseQuoteKey, resetCaches };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -328,7 +328,7 @@
     if (id !== running) return;
     const res = await vf.verify(cert, {
       supported: F.supported, attested: F.attested_models, registry: F.registry,
-      rpc: F.rpc, rpcFallback: F.rpc_fallback, pccs: F.pccs,
+      rpc: F.rpc, pccs: F.pccs,
       attestationPolicy: F.attestation_policy, tee: F.tee, recorded: recordedLine(entry, !!mutate),
     }, (stepId, st, d, lbl) => { if (id === running) onStep(stepId, st, d, lbl); });
     if (id !== running) return;

@@ -1,6 +1,8 @@
 """NEAR access: reads over JSON-RPC (finalized), owner writes through near-cli-rs (keys stay in the OS keychain)."""
 
 import base64
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import os
@@ -15,14 +17,11 @@ import requests
 
 from fuin import _http
 
-# rpc.testnet.near.org rate-limits hard (HTTP 429 after ~15 calls); FastNEAR's public testnet RPC did not, Nov 3
-# Archival endpoints: a certificate cites blocks and transactions older than a regular node keeps (about two days on
-# testnet; seen Nov 5: Nov 3 transactions already gone from the regular endpoints). FUIN_TESTNET_RPC pins one endpoint.
-# NEAR's own archival-rpc.testnet.near.org answered only with a deprecation notice on Nov 6 but serves the full history
-# again (checked Nov 7: the Nov 3 seal transaction and live blocks), so it is the fallback, tried on retries. A
-# rate-limit or deprecation answer from either one moves on to the other instead of ending the check.
-ARCHIVAL = ["https://archival-rpc.testnet.fastnear.com", "https://archival-rpc.testnet.near.org"]
-NETWORKS = {"testnet": os.environ.get("FUIN_TESTNET_RPC", ARCHIVAL[0])}
+# Testnet history is served by one public archival endpoint: FastNEAR's archival testnet RPC.
+# NEAR's own archival-rpc.testnet.near.org is deprecated (answers -429 "THIS ENDPOINT IS DEPRECATED" to every request),
+# and regular nodes keep only recent blocks. FUIN_TESTNET_RPC overrides the endpoint.
+ARCHIVAL = ["https://archival-rpc.testnet.fastnear.com"]
+NETWORKS = {"testnet": os.environ.get("FUIN_TESTNET_RPC") or ARCHIVAL[0]}
 # Verifier's trusted registry configuration (spec: Registry identity is pinned).
 REGISTRY = {"network": "testnet", "account": "registry.fuin.testnet",
             "code_hash": "HvqaWNNceCX7AMtsanPobAt5mkAE2MsZdP2BURA2cgef"}
@@ -36,13 +35,12 @@ _MEM_CACHE_LOCK = threading.Lock()
 _MEM_CACHE: dict[str, dict] = {}  # immutable finalized txs and fixed-block queries, keyed by (endpoint, method, params)
 _TTL_CACHE: dict[str, tuple[float, object]] = {}  # short-TTL verifier-only cache for read-only finality="final" queries
 _MEM_KEY_LOCKS: dict[str, threading.Lock] = {}
-_RPC_SEM = threading.Semaphore(3)  # stay under public FastNEAR archival burst limits while overlapping non-RPC I/O
+_RPC_SEM = threading.Semaphore(4)  # overlap RPCs with non-RPC I/O while keeping burst size bounded
 _RPC_PACE_LOCK = threading.Lock()
 _RPC_NEXT_AT = 0.0
 _RPC_COOLDOWN_UNTIL = 0.0
-_RPC_MIN_INTERVAL = float(os.environ.get("FUIN_RPC_INTERVAL", "0.25"))  # fast for single certs; adapts upward on HTTP 429
+_RPC_MIN_INTERVAL = float(os.environ.get("FUIN_RPC_INTERVAL", "0.1"))  # fast when unthrottled; adapts upward on HTTP 429
 _RPC_CUR_INTERVAL = _RPC_MIN_INTERVAL
-_DEPRECATED_UNTIL: dict[str, float] = {}
 
 
 def _pace_rpc() -> None:
@@ -89,7 +87,7 @@ def _mem_lock(key: str) -> threading.Lock:
 
 
 def _endpoint(network: str) -> str:
-    return os.environ.get("FUIN_TESTNET_RPC", NETWORKS["testnet"]) if network == "testnet" else NETWORKS[network]
+    return (os.environ.get("FUIN_TESTNET_RPC") or NETWORKS["testnet"]) if network == "testnet" else NETWORKS[network]
 
 
 def _query_key(method: str, params, network: str) -> str:
@@ -120,46 +118,49 @@ def _transient(err) -> bool:
     return (isinstance(err, dict) and err.get("code") == -429) or "DEPRECATED" in s or "TOO_MANY_REQUESTS" in s
 
 
+def _retry_after(headers) -> float:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date); 0 if absent, zero, or invalid."""
+    raw = (headers.get("Retry-After") or "").strip() if headers else ""
+    if not raw:
+        return 0.0
+    if raw.isdigit():
+        return float(int(raw))
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, dt.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
 def _rpc_fetch(method: str, params, network: str) -> dict:
-    attempts = 10  # public RPCs rate-limit (HTTP 429); back off long enough to outlast a 60 s sliding IP window
-    pinned = network != "testnet" or "FUIN_TESTNET_RPC" in os.environ
-    primary = _endpoint(network)
-    all_urls = [primary] + ([] if pinned else [u for u in ARCHIVAL if u != primary])
+    attempts = 10  # retry the endpoint itself with backoff on throttling or dropped requests before giving up
+    url = _endpoint(network)
     for attempt in range(attempts):
-        now = time.time()
-        live_urls = [u for u in all_urls if _DEPRECATED_UNTIL.get(u, 0) <= now] if requests.post is _http._ORIG_POST else all_urls
-        urls = live_urls or all_urls
-        url = urls[attempt % len(urls)]
-        wait = min(2 ** attempt, 30)
+        wait = float(min(2 ** attempt, 30))
         try:
             _pace_rpc()
             with _RPC_SEM:
                 r = _http.post(url, json={"jsonrpc": "2.0", "id": "fuin", "method": method, "params": params}, timeout=30)
-            if r.status_code in (429, 502, 503, 504):
-                deprecated = "DEPRECATED" in r.text.upper()
-                if deprecated and requests.post is _http._ORIG_POST:
-                    _DEPRECATED_UNTIL[url] = time.time() + 300
-                    wait = 0.25 if len(urls) > 1 else wait
-                else:
-                    if r.headers.get("Retry-After", "").isdigit():
-                        ra = int(r.headers["Retry-After"])
-                        if ra > 0:
-                            wait = min(max(wait, ra), 30)  # ignore Retry-After: 0 (FastNEAR sends 0 on 429; keep exponential backoff)
-                    if r.status_code == 429:
-                        _rpc_note_429(wait)
+            if r.status_code == 429 or r.status_code >= 500:
+                ra = _retry_after(r.headers)
+                if ra > 0:
+                    wait = min(max(wait, ra), 60.0)  # honor positive Retry-After; ignore 0 so exponential backoff holds
+                if r.status_code == 429:
+                    _rpc_note_429(wait)
                 raise RpcError(f"HTTP {r.status_code}")
             d = r.json()
-            if "error" in d and _transient(d["error"]):  # a throttled or retired endpoint: try the other one
+            if not isinstance(d, dict) or ("error" not in d and "result" not in d):
+                raise RpcError(f"unexpected RPC response (HTTP {r.status_code})")
+            if "error" in d and _transient(d["error"]):
                 err_s = json.dumps(d["error"]).upper()
-                if "DEPRECATED" in err_s and requests.post is _http._ORIG_POST:
-                    _DEPRECATED_UNTIL[url] = time.time() + 300
-                    wait = 0.25 if len(urls) > 1 else wait
-                elif d["error"].get("code") == -429 or "TOO_MANY_REQUESTS" in err_s:
+                if (isinstance(d["error"], dict) and d["error"].get("code") == -429) or "TOO_MANY_REQUESTS" in err_s:
                     _rpc_note_429(wait)
                 raise RpcError(json.dumps(d["error"])[:200])
         except (requests.RequestException, ValueError, RpcError) as e:
             if attempt == attempts - 1:
-                raise RpcError(f"{method}: {e} (set FUIN_TESTNET_RPC to another testnet RPC to retry elsewhere)") from e
+                raise RpcError(f"{method}: {e} (set FUIN_TESTNET_RPC to another testnet archival RPC to retry elsewhere)") from e
             time.sleep(wait)
             continue
         _rpc_note_ok()
