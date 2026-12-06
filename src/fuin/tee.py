@@ -4,6 +4,7 @@ The TEE scorer (tee/, a wasm32-wasip2 build pinned in policy/tee-v2.json; canoni
 of one run from the sealed bytes, inside an Intel TDX enclave, and returns only the roots, the total and the signer.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import json
@@ -20,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from fuin import POLICY, core, near
+from fuin import POLICY, _http, core, near
 from fuin import policy as P
 
 TEE_POLICY = POLICY / "tee-v2.json"
@@ -144,15 +145,15 @@ def fastfs_upload(signer: str, data: bytes, ext: str, mime: str) -> str:
         _near_file(signer, signer, "__fastdata_fastfs", p, "1 Tgas", "0 NEAR")
     url = f"https://test.fastfs.io/{signer}/{signer}/{h}.{ext}"
     for _ in range(30):
-        r = requests.get(url, timeout=60)
+        r = _http.get(url, timeout=60)
         if r.status_code == 200 and hashlib.sha256(r.content).hexdigest() == h:
             return url
         time.sleep(6)
     raise RuntimeError(f"FastFS doesn't serve {url} yet")
 
 
-def _output_from_chain(tx: str, signer: str) -> dict:
-    st = near.rpc("EXPERIMENTAL_tx_status", {"tx_hash": tx, "sender_account_id": signer, "wait_until": "FINAL"})
+def _output_from_chain(tx: str, signer: str, *, st: dict | None = None) -> dict:
+    st = st if st is not None else near.rpc("EXPERIMENTAL_tx_status", {"tx_hash": tx, "sender_account_id": signer, "wait_until": "FINAL"})
     failed = None
     for r in st["receipts_outcome"]:
         val = r["outcome"]["status"].get("SuccessValue")
@@ -184,8 +185,8 @@ def outcome(p: dict, signer: str) -> dict:
     with the same request after an interruption, it waits for that execution instead of starting another."""
     if not near.deliver(p, signer):
         raise RuntimeError(f"request_execution {p['tx']} never reached the chain")
-    near.final_status(p["tx"], signer)
-    return _output_from_chain(p["tx"], signer)
+    st_tx = near.final_status(p["tx"], signer)
+    return _output_from_chain(p["tx"], signer, st=st_tx if isinstance(st_tx, dict) and st_tx.get("receipts_outcome") else None)
 
 
 def execute(signer: str, input_obj: dict, sc: dict | None = None, project: str | None = None, secrets_ref: dict | None = None
@@ -202,7 +203,7 @@ def fetch_record(tx: str) -> dict:
     """OutLayer's attestation record for an execution (embedded in the certificate; verification never calls this API)."""
     url = f"{tee_policy()['outlayer']['api']}/attestations/by-tx/{tx}"
     for _ in range(20):
-        r = requests.get(url, timeout=60)
+        r = _http.get(url, timeout=60)
         if r.status_code == 200:
             return r.json()
         time.sleep(6)
@@ -271,7 +272,7 @@ def _sealed_task(owner: str, host, sc: dict, mode: str, plain: dict) -> tuple[st
     blob, eph_pub, nonce = encrypt(jdump(plain).encode(), key["pub"])
     url, encoding, cleanup = host(blob)
     try:
-        served = requests.get(url, timeout=120).content
+        served = _http.get(url, timeout=120).content
         return execute(owner, {"mode": mode, "url": url, "blob_sha256": hashlib.sha256(served).hexdigest(),
                                "encoding": encoding, "sealed": key["sealed"], "eph_pub": eph_pub, "nonce": nonce}, sc)
     finally:
@@ -330,7 +331,7 @@ def fetch_sources(items: list[dict]) -> dict[str, str]:
     commit, paths = ground_sources(items)
     out = {}
     for p in paths:
-        r = requests.get(f"https://raw.githubusercontent.com/{GROUND_REPO}/{commit}/{p}", timeout=60)
+        r = _http.get(f"https://raw.githubusercontent.com/{GROUND_REPO}/{commit}/{p}", timeout=60)
         r.raise_for_status()
         out[p] = r.content.decode("utf-8")
     return out
@@ -485,14 +486,23 @@ def check_asked_lock(cert: dict) -> str:
     code. That every ask came after the seal is the asked-check's part (check_asked_check_local)."""
     a, h = cert["benchmark"]["policy"]["audit"], cert["benchmark"]["seal_height"]
     proj, acct = a["asker_project"], a["asker_project"].split("/")[0]
+    contract = tee_policy()["outlayer"]["contract"]
     q = lambda kind, **kw: near.rpc("query", {"request_type": kind, "block_id": h, **kw})
-    keys = q("view_access_key_list", account_id=acct)["keys"]
-    code = q("view_account", account_id=acct)["code_hash"]
-    _need(keys == [] and code == "11111111111111111111111111111111", "tee_asked_unlocked")
-    view = lambda method, args: json.loads(bytes(q("call_function", account_id=tee_policy()["outlayer"]["contract"], method_name=method,
+    view = lambda method, args: json.loads(bytes(q("call_function", account_id=contract, method_name=method,
                                                    args_base64=base64.b64encode(json.dumps(args).encode()).decode())["result"]))
-    project = view("get_project", {"project_id": proj})
-    versions = view("list_versions", {"project_id": proj, "from_index": 0, "limit": 10})
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        f_keys = pool.submit(q, "view_access_key_list", account_id=acct)
+        f_acct = pool.submit(q, "view_account", account_id=acct)
+        f_proj = pool.submit(view, "get_project", {"project_id": proj})
+        f_vers = pool.submit(view, "list_versions", {"project_id": proj, "from_index": 0, "limit": 10})
+        keys = f_keys.result()["keys"]
+        code = f_acct.result()["code_hash"]
+        _need(keys == [] and code == "11111111111111111111111111111111", "tee_asked_unlocked")
+        project = f_proj.result()
+        versions = f_vers.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     _need(isinstance(project, dict) and project.get("owner") == acct and project.get("active_version") == a["asker_wasm_sha256"]
           and [v.get("wasm_hash") for v in versions] == [a["asker_wasm_sha256"]], "tee_asked_unlocked")
     return f"{proj} was locked at the seal (block {h}): its owner had no keys and no code, and its only version was the sealed asker"
@@ -526,23 +536,30 @@ def check_remote(ev, cert: dict) -> str:
         quote_hex = base64.b64decode(rec["tdx_quote"], validate=True).hex()
     except ValueError:
         raise TeeRefused("tee_attestation_invalid") from None
-    try:
-        status, _adv, td = A.verify_quote(quote_hex)
-    except (ValueError, TypeError) as e:
-        raise TeeRefused("tee_attestation_invalid") from e
-    _need(status != "Revoked" and int(td["td_attributes"][:2], 16) & 1 == 0, "tee_attestation_invalid")
-    if rec["timestamp"] < V1_CUTOFF:
-        raise TeeUnapproved("tee_unapproved")
-    rd = td["report_data"].lower()
-    _need(rd[:64] == task_hash_v1(rec) and set(rd[64:]) <= {"0"}, "tee_attestation_invalid")
-    m = {"mrtd": td["mr_td"], "rtmr0": td["rt_mr0"], "rtmr1": td["rt_mr1"], "rtmr2": td["rt_mr2"], "rtmr3": td["rt_mr3"]}
-    res = near.rpc("query", {"request_type": "call_function", "block_id": rec["block_height"], "account_id": tp["outlayer"]["register"],
-                             "method_name": "is_measurements_approved",
-                             "args_base64": base64.b64encode(json.dumps({"measurements": m}).encode()).decode()})
-    if json.loads(bytes(res["result"])) is not True:
-        raise TeeUnapproved("tee_unapproved")
     owner_id = cert["registry"]["owner"]
-    st = near.rpc("EXPERIMENTAL_tx_status", {"tx_hash": ev["transaction_hash"], "sender_account_id": owner_id, "wait_until": "FINAL"})
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        f_quote = pool.submit(A.verify_quote, quote_hex)
+        f_tx = pool.submit(near.rpc, "EXPERIMENTAL_tx_status",
+                           {"tx_hash": ev["transaction_hash"], "sender_account_id": owner_id, "wait_until": "FINAL"})
+        try:
+            status, _adv, td = f_quote.result()
+        except (ValueError, TypeError) as e:
+            raise TeeRefused("tee_attestation_invalid") from e
+        _need(status != "Revoked" and int(td["td_attributes"][:2], 16) & 1 == 0, "tee_attestation_invalid")
+        if rec["timestamp"] < V1_CUTOFF:
+            raise TeeUnapproved("tee_unapproved")
+        rd = td["report_data"].lower()
+        _need(rd[:64] == task_hash_v1(rec) and set(rd[64:]) <= {"0"}, "tee_attestation_invalid")
+        m = {"mrtd": td["mr_td"], "rtmr0": td["rt_mr0"], "rtmr1": td["rt_mr1"], "rtmr2": td["rt_mr2"], "rtmr3": td["rt_mr3"]}
+        res = near.rpc("query", {"request_type": "call_function", "block_id": rec["block_height"], "account_id": tp["outlayer"]["register"],
+                                 "method_name": "is_measurements_approved",
+                                 "args_base64": base64.b64encode(json.dumps({"measurements": m}).encode()).decode()})
+        if json.loads(bytes(res["result"])) is not True:
+            raise TeeUnapproved("tee_unapproved")
+        st = f_tx.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     tx = st["transaction"]
     _need(tx["signer_id"] == owner_id and tx["receiver_id"] == tp["outlayer"]["contract"])
     call = tx["actions"][0].get("FunctionCall", {}) if tx["actions"] else {}

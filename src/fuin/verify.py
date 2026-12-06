@@ -4,12 +4,16 @@ Outcome: REFUSED <code> if any known evidence is invalid; else CAN'T CERTIFY <co
 unavailable or unsupported; else VERIFIED with its scope, warnings and limits.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import json
 import re
 import requests
 import yaml
+
+from eth_account import Account
+from eth_account.messages import encode_defunct
 
 from fuin import attestation, tee, core, e2ee, inference, near, owner, provenance
 from fuin import policy as P
@@ -352,23 +356,23 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             except tee.TeeUnapproved as e:
                 deferred.append((str(e), "the grounding build, or the near/docs commit it cites, is not one this verifier pins"))
 
-        # D. network checks
+        # D. network checks — independent groups run concurrently; results merge in canonical order so
+        # REFUSED always beats CAN'T CERTIFY and check/warning ordering stays deterministic.
         used = {it["signature"]["signing_address"].lower() for it in items}
 
-        def attest():
-            nonlocal trace
+        def attest(gc, gw, gd, extra):
             results = [attestation.check_report(c, r["preflight_nonce"], pol_att) for c in reports if str(c.get("signing_address", "")).lower() in used]
             for x in results:
                 if x["outcome"][0] == "refused":
                     raise Refused(x["outcome"][1])
             acc = [x for x in results if x["outcome"][0].startswith("accepted")]
             if len(acc) != 1 or len(used) != 1 or acc[0]["model"] != r["model_id"]:
-                deferred.append((next((x["outcome"][1] for x in results if x["outcome"][0] == "cant_certify"), "measurement_unapproved"), ""))
+                gd.append((next((x["outcome"][1] for x in results if x["outcome"][0] == "cant_certify"), "measurement_unapproved"), ""))
                 return
             if acc[0]["outcome"][0] == "accepted_with_warning":
-                warnings.append(f"TCB status {acc[0]['quote_status']} advisories {acc[0]['advisories']}")
-            ok("attestation", f"signer {acc[0]['signing_address']} quote {acc[0]['quote_status']}, NRAS {acc[0].get('nras_ok')}, "
-               f"compose {acc[0]['compose_hash'][:12]}… under {pol_att['version']}")
+                gw.append(f"TCB status {acc[0]['quote_status']} advisories {acc[0]['advisories']}")
+            gc.append(("attestation", "pass", f"signer {acc[0]['signing_address']} quote {acc[0]['quote_status']}, NRAS {acc[0].get('nras_ok')}, "
+                       f"compose {acc[0]['compose_hash'][:12]}… under {pol_att['version']}"))
             # the accepted report itself, not the first with this signer: instances can share a key (review 4)
             rep = next(c for c in reports if c["signing_address"].lower() == acc[0]["signing_address"].lower() and c["model_name"] == r["model_id"])
             try:
@@ -376,101 +380,137 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             except provenance.TraceInvalid as e:
                 raise Refused("attestation_invalid") from e
             except (requests.RequestException, RuntimeError) as e:  # GitHub or Intel unreachable
-                deferred.append(("evidence_unavailable", f"deployment trace: {str(e)[:200]}"))
+                gd.append(("evidence_unavailable", f"deployment trace: {str(e)[:200]}"))
                 return
             except (provenance.TraceUnavailable, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as e:  # VERIFIED requires the trace; a compose file that isn't a mapping is no trace
-                deferred.append(("deployment_untraced", str(e)[:200]))
+                gd.append(("deployment_untraced", str(e)[:200]))
                 return
-            trace = tr
+            extra["trace"] = tr
             svc = tr["services"]
-            ok("deployment trace", f"compose-manager log (quote {tr['cm_quote_status']}) → {tr['repo']}: "
-               + "; ".join(f"{x['service']} @{x['tag']} {x['file']} image …{x['image'][-12:]} weights {x['model_path'].split('/')[-1] if x['model_path'] else '?'}"
-                           + (f" rev {x['model_revision'][:10]}" if x['model_revision'] else "")
-                           + ((f" + LoRA adapter {x['adapter']['weights'] or x['adapter']['path']}"
-                               + (f" rev {x['adapter']['revision'][:10]}" if x['adapter']['revision'] else "")) if x.get("adapter") else "")
-                           + (f" (same instance also serves LoRA adapters under other names: {', '.join(x['lora_modules'])})"
-                              if x.get("lora_modules") else "") for x in svc[:2])
-               + (f" (+{len(svc) - 2} more replicas)" if len(svc) > 2 else ""))
+            gc.append(("deployment trace", "pass", f"compose-manager log (quote {tr['cm_quote_status']}) → {tr['repo']}: "
+                       + "; ".join(f"{x['service']} @{x['tag']} {x['file']} image …{x['image'][-12:]} weights {x['model_path'].split('/')[-1] if x['model_path'] else '?'}"
+                                   + (f" rev {x['model_revision'][:10]}" if x['model_revision'] else "")
+                                   + ((f" + LoRA adapter {x['adapter']['weights'] or x['adapter']['path']}"
+                                       + (f" rev {x['adapter']['revision'][:10]}" if x['adapter']['revision'] else "")) if x.get("adapter") else "")
+                                   + (f" (same instance also serves LoRA adapters under other names: {', '.join(x['lora_modules'])})"
+                                      if x.get("lora_modules") else "") for x in svc[:2])
+                       + (f" (+{len(svc) - 2} more replicas)" if len(svc) > 2 else "")))
             for x in svc[:1]:
                 if x.get("adapter") and not x["adapter"]["revision"]:
-                    warnings.append(f"{r['model_id']} is a LoRA adapter loaded from {x['adapter']['path']} on the traced base weights; "
-                                    "the adapter is not pinned to a published revision")
+                    gw.append(f"{r['model_id']} is a LoRA adapter loaded from {x['adapter']['path']} on the traced base weights; "
+                              "the adapter is not pinned to a published revision")
             built = []  # SLSA v1 provenance where NEAR publishes it; its absence or an outage is a warning, never a verdict
-            for img in sorted({x["image"] for x in svc}):
-                short = f"{img.split('@')[0].removeprefix('docker.io/')}@…{img[-8:]}"  # e.g. lmsysorg/sglang@…d85856b1
+            imgs = sorted({x["image"] for x in svc})
+
+            def _check_img(img):
+                short = f"{img.split('@')[0].removeprefix('docker.io/')}@…{img[-8:]}"
                 try:
-                    bp = provenance.build_provenance(img)
+                    return short, provenance.build_provenance(img), None
                 except provenance.ProvenanceInvalid as e:
-                    warnings.append(f"image {short}: build provenance present but INVALID ({e})")
-                    continue
+                    return short, None, ("invalid", str(e))
                 except Exception as e:  # noqa: BLE001 — registry, TUF or network trouble: not checked, said so
-                    warnings.append(f"image {short}: build provenance not checked ({type(e).__name__})")
-                    continue
-                if bp is None:
-                    warnings.append(f"image {short}: no published build provenance (SLSA)")
+                    return short, None, ("err", type(e).__name__)
+
+            if len(imgs) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(imgs))) as ipool:
+                    img_results = list(ipool.map(_check_img, imgs))
+            else:
+                img_results = [_check_img(img) for img in imgs]
+            for short, bp, err in img_results:
+                if err is not None:
+                    kind, msg = err
+                    if kind == "invalid":
+                        gw.append(f"image {short}: build provenance present but INVALID ({msg})")
+                    else:
+                        gw.append(f"image {short}: build provenance not checked ({msg})")
+                elif bp is None:
+                    gw.append(f"image {short}: no published build provenance (SLSA)")
                 else:
                     built.append(f"{short} built by {bp['repository'].removeprefix('https://')} {bp['workflow']} "
                                  f"@{(bp['commit'] or '?')[:8]} (SLSA v1, sigstore)")
             if built:
-                ok("build provenance", "; ".join(built))
+                gc.append(("build provenance", "pass", "; ".join(built)))
 
-        rec = None
-
-        def registry():
-            nonlocal rec
+        def registry_and_sample(gc, gw, gd, extra):
             reg = cert["registry"]
             _req({kk: reg.get(kk) for kk in near.REGISTRY} == near.REGISTRY, "registry_mismatch")
-            _req(near.code_hash(reg["account"]) == near.REGISTRY["code_hash"], "registry_mismatch")
-            got = near.view(reg["account"], "get_benchmark", {"owner": reg["owner"], "benchmark_id": b["id"]})
-            _req(got is not None, "record_mismatch")
-            _req((got["root"], got["n"], got["policy_hash"], got["models"], got["seal_height"]) ==
-                 (b["root"], n, b["policy_hash"], b["models"], b["seal_height"]), "record_mismatch")
-            mine = [x for x in got["runs"] if x["model_id"] == r["model_id"] and x["run_index"] == r["run_index"]]
-            _req(len(mine) == 1 and (mine[0]["run_root"], mine[0]["total_score"], mine[0]["commit_height"]) ==
-                 (r["run_root"], r["total_score"], r["commit_height"]), "record_mismatch")
-            _req(got["close_height"] == a["close_height"], "record_mismatch")
-            # the signed transactions' own arguments, not only the contract's state: the contract wasn't built reproducibly,
-            # so the values the owner committed are read from what the owner signed
             signed = {"seal": {"benchmark_id": b["id"], "root": b["root"], "n": b["n"], "policy_hash": b["policy_hash"], "models": b["models"]},
                       "commit_run": {"benchmark_id": b["id"], "model_id": r["model_id"], "run_root": r["run_root"], "total_score": r["total_score"]},
                       "close_round": {"benchmark_id": b["id"]}}
-            for tx, method, h in ((b["seal_tx"], "seal", b["seal_height"]), (r["commit_tx"], "commit_run", r["commit_height"]),
-                                  (a["close_tx"], "close_round", a["close_height"])):
-                rc = near.tx_receipt(tx, reg["owner"], reg["account"], method)
-                _req(rc["block_height"] == h and rc["args"] == signed[method], "record_mismatch")
-            _req(got["seal_height"] < r["commit_height"] < got["close_height"], "commit_order_invalid")
-            seal_hdr = near.block(b["seal_height"])
-            _req(seal_hdr is not None and seal_hdr["hash"] == b["seal_block_hash"], "record_mismatch")
-            if near.access_key_count(reg["account"]):
-                warnings.append(f"{reg['account']} still has an access key: its code can be replaced, so records are not guaranteed append-only")
-            history = sorted(x["run_index"] for x in got["runs"] if x["model_id"] == r["model_id"])
-            rec = got
-            ok("registry", f"{reg['account']} code {near.REGISTRY['code_hash'][:10]}…; seal {b['seal_height']} < commit {r['commit_height']} < close {a['close_height']}; "
-                          f"the signed seal and commit arguments match; committed runs for this model: {history}")
-
-        def sample():
-            if rec is None:  # registry unavailable: already deferred
-                return
-            close_hdr = near.block(a["close_height"])
-            _req(close_hdr is not None and close_hdr["hash"] == a["close_block_hash"], "audit_sample_mismatch")
-            if tee_round:
-                ctx = owner.audit_context(cert, rec, close_hdr["hash"])
-                _req(ctx["runs"] == a["round_runs"], "audit_sample_mismatch")
-                ok("round closed", f"closed at {a['close_height']}; no sample: a TEE-scored round reveals nothing")
-                return
             threshold = a["close_height"] + 2
-            seed_hdr = near.select_seed_block(threshold, wait_s=0)
-            _req(seed_hdr["height"] == a["seed_height"] and seed_hdr["hash"] == a["seed_block_hash"], "audit_sample_mismatch")
-            _req(near.check_seed_block(seed_hdr, threshold), "audit_sample_mismatch")
-            ctx = owner.audit_context(cert, rec, close_hdr["hash"])
-            _req(ctx["runs"] == a["round_runs"], "audit_sample_mismatch")
-            seed = core.audit_seed(owner.near_b58decode(seed_hdr["hash"]), core.context_hash(ctx))
-            derived = core.sample_indices(seed, n, k)
-            _req(seed.hex() == a["seed"] and derived == a["indices"], "audit_sample_mismatch")
-            _req(rv == derived, "reveal_mismatch")
-            ok("audit sample", f"seed block {seed_hdr['height']} (first final block ≥ close+2); indices {a['indices']}")
+            pool = ThreadPoolExecutor(max_workers=4)
+            try:
+                # 60s in-process TTL for read-only finality="final" metadata during batch verify (as site/verify.js's FINAL_TTL_MS),
+                # respecting test monkeypatches that don't accept ttl_s.
+                f_code = pool.submit(near.code_hash, reg["account"], **({"ttl_s": 60} if near.code_hash is near._ORIG_CODE_HASH else {}))
+                f_bench = pool.submit(near.view, reg["account"], "get_benchmark", {"owner": reg["owner"], "benchmark_id": b["id"]},
+                                      **({"ttl_s": 60} if near.view is near._ORIG_VIEW else {}))
+                f_seal = pool.submit(near.tx_receipt, b["seal_tx"], reg["owner"], reg["account"], "seal")
+                f_commit = pool.submit(near.tx_receipt, r["commit_tx"], reg["owner"], reg["account"], "commit_run")
+                f_close = pool.submit(near.tx_receipt, a["close_tx"], reg["owner"], reg["account"], "close_round")
+                f_keys = pool.submit(near.access_key_count, reg["account"], **({"ttl_s": 60} if near.access_key_count is near._ORIG_ACCESS_KEY_COUNT else {}))
+                f_fin = (pool.submit(near.final_height, **({"ttl_s": 60} if near.final_height is near._ORIG_FINAL_HEIGHT else {}))
+                         if not tee_round else None)
+                f_seed = pool.submit(near.block, a["seed_height"]) if (not tee_round and a["seed_height"] >= threshold) else None
 
-        def tee_remote():
+                _req(f_code.result() == near.REGISTRY["code_hash"], "registry_mismatch")
+                got = f_bench.result()
+                _req(got is not None, "record_mismatch")
+                _req((got["root"], got["n"], got["policy_hash"], got["models"], got["seal_height"]) ==
+                     (b["root"], n, b["policy_hash"], b["models"], b["seal_height"]), "record_mismatch")
+                mine = [x for x in got["runs"] if x["model_id"] == r["model_id"] and x["run_index"] == r["run_index"]]
+                _req(len(mine) == 1 and (mine[0]["run_root"], mine[0]["total_score"], mine[0]["commit_height"]) ==
+                     (r["run_root"], r["total_score"], r["commit_height"]), "record_mismatch")
+                _req(got["close_height"] == a["close_height"], "record_mismatch")
+                # the signed transactions' own arguments, not only the contract's state: the contract wasn't built reproducibly,
+                # so the values the owner committed are read from what the owner signed
+                rc_by_method = {}
+                for method, h, fut in (("seal", b["seal_height"], f_seal), ("commit_run", r["commit_height"], f_commit),
+                                       ("close_round", a["close_height"], f_close)):
+                    rc = fut.result()
+                    _req(rc["block_height"] == h and rc["args"] == signed[method], "record_mismatch")
+                    rc_by_method[method] = rc
+                _req(got["seal_height"] < r["commit_height"] < got["close_height"], "commit_order_invalid")
+                # tx_receipt already fetched the finalized block header for seal_tx and close_tx; reuse its hash
+                seal_hash = rc_by_method["seal"].get("block_hash")
+                if not seal_hash:
+                    seal_hdr = near.block(b["seal_height"])
+                    seal_hash = seal_hdr["hash"] if seal_hdr else None
+                _req(seal_hash == b["seal_block_hash"], "record_mismatch")
+                if f_keys.result():
+                    gw.append(f"{reg['account']} still has an access key: its code can be replaced, so records are not guaranteed append-only")
+                history = sorted(x["run_index"] for x in got["runs"] if x["model_id"] == r["model_id"])
+                gc.append(("registry", "pass", f"{reg['account']} code {near.REGISTRY['code_hash'][:10]}…; seal {b['seal_height']} < commit {r['commit_height']} < close {a['close_height']}; "
+                           f"the signed seal and commit arguments match; committed runs for this model: {history}"))
+
+                close_hash = rc_by_method["close_round"].get("block_hash")
+                if not close_hash:
+                    close_hdr = near.block(a["close_height"])
+                    close_hash = close_hdr["hash"] if close_hdr else None
+                _req(close_hash == a["close_block_hash"], "audit_sample_mismatch")
+                if tee_round:
+                    ctx = owner.audit_context(cert, got, close_hash)
+                    _req(ctx["runs"] == a["round_runs"], "audit_sample_mismatch")
+                    gc.append(("round closed", "pass", f"closed at {a['close_height']}; no sample: a TEE-scored round reveals nothing"))
+                    return
+                fin = f_fin.result()
+                if fin < threshold:
+                    raise near.RpcError("seed block not final yet")
+                _req(a["seed_height"] >= threshold, "audit_sample_mismatch")
+                seed_hdr = f_seed.result()
+                _req(seed_hdr is not None and seed_hdr["height"] == a["seed_height"] and seed_hdr["hash"] == a["seed_block_hash"]
+                     and seed_hdr["prev_height"] < threshold and seed_hdr["height"] <= fin, "audit_sample_mismatch")
+                ctx = owner.audit_context(cert, got, close_hash)
+                _req(ctx["runs"] == a["round_runs"], "audit_sample_mismatch")
+                seed = core.audit_seed(owner.near_b58decode(seed_hdr["hash"]), core.context_hash(ctx))
+                derived = core.sample_indices(seed, n, k)
+                _req(seed.hex() == a["seed"] and derived == a["indices"], "audit_sample_mismatch")
+                _req(rv == derived, "reveal_mismatch")
+                gc.append(("audit sample", "pass", f"seed block {seed_hdr['height']} (first final block ≥ close+2); indices {a['indices']}"))
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        def tee_remote(gc, gw, gd, extra):
             if tee_info is None:
                 return
             try:
@@ -478,17 +518,17 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             except tee.TeeRefused as e:
                 raise Refused(str(e)) from e
             except tee.TeeUnapproved as e:
-                deferred.append((str(e), "OutLayer worker measurements not approved at the execution's block, or legacy format"))
+                gd.append((str(e), "OutLayer worker measurements not approved at the execution's block, or legacy format"))
                 return
             u = tee_info.get("unreadable")
             if u is not None:
-                counted["unreadable"] = u
-            ok("tee score", f"all {n} items rebuilt and re-scored inside an OutLayer TDX enclave by scorer {tee_info['pin'][:12]}… "
-                            f"(task {tee_info['task']}): total {r['total_score']}/{n} and both roots match"
-                            + (f"; {u} unreadable answer{'' if u == 1 else 's'} (counted inside the TEE)" if u is not None else "")
-                            + f"; {detail}")
+                extra["unreadable"] = u
+            gc.append(("tee score", "pass", f"all {n} items rebuilt and re-scored inside an OutLayer TDX enclave by scorer {tee_info['pin'][:12]}… "
+                       f"(task {tee_info['task']}): total {r['total_score']}/{n} and both roots match"
+                       + (f"; {u} unreadable answer{'' if u == 1 else 's'} (counted inside the TEE)" if u is not None else "")
+                       + f"; {detail}"))
 
-        def ground_remote():
+        def ground_remote(gc, gw, gd, extra):
             if ground_info is None:
                 return
             try:
@@ -496,40 +536,72 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             except tee.TeeRefused as e:
                 raise Refused(str(e)) from e
             except tee.TeeUnapproved as e:
-                deferred.append((str(e), "OutLayer worker measurements not approved at the grounding's block, or legacy format"))
+                gd.append((str(e), "OutLayer worker measurements not approved at the grounding's block, or legacy format"))
                 return
             f = ground_info["flagged"]
-            ok("answer keys", f"{n - len(f)}/{n} answer keys appear in their cited line of near/docs at {ground_info['commit'][:8]}, "
-                              f"checked inside an OutLayer TDX enclave by build {ground_info['pin'][:12]}… (task {ground_info['task']})"
-                              + (f"; {len(f)} flagged, not checked (a derived answer or a broader alternative): item{'' if len(f) == 1 else 's'} "
-                                 + ", ".join(map(str, f)) if f else "") + f"; {detail}")
+            gc.append(("answer keys", "pass", f"{n - len(f)}/{n} answer keys appear in their cited line of near/docs at {ground_info['commit'][:8]}, "
+                       f"checked inside an OutLayer TDX enclave by build {ground_info['pin'][:12]}… (task {ground_info['task']})"
+                       + (f"; {len(f)} flagged, not checked (a derived answer or a broader alternative): item{'' if len(f) == 1 else 's'} "
+                          + ", ".join(map(str, f)) if f else "") + f"; {detail}"))
 
-        def asked_remote():
-            if asked_info is None:
+        def asked_remote(gc, gw, gd, extra):
+            if asked_info is None or check_info is None:
                 return
-            if check_info is None:
-                return
+            apool = ThreadPoolExecutor(max_workers=3)
             try:
-                detail = tee.check_remote(asked_ev, cert)
-                tee.check_remote(check_ev, cert)
-                lock = tee.check_asked_lock(cert)
+                f_asked = apool.submit(tee.check_remote, asked_ev, cert)
+                f_check = apool.submit(tee.check_remote, check_ev, cert)
+                f_lock = apool.submit(tee.check_asked_lock, cert)
+                detail = f_asked.result()
+                f_check.result()
+                lock = f_lock.result()
             except tee.TeeRefused as e:
                 raise Refused(str(e)) from e
             except tee.TeeUnapproved as e:
-                deferred.append((str(e), "OutLayer worker measurements not approved at the aggregate's block, or legacy format"))
+                gd.append((str(e), "OutLayer worker measurements not approved at the aggregate's block, or legacy format"))
                 return
+            finally:
+                apool.shutdown(wait=False, cancel_futures=True)
             u, rt = asked_info.get("unreadable"), asked_info["retried"]
             if u is not None:
-                counted["unreadable"] = u
-            ok("asked once", f"all {n} answers asked once inside an OutLayer TDX enclave by asker {asked_info['pin'][:12]}… in "
-                             f"{asked_info['project']} (aggregate task {asked_info['task']}): total {r['total_score']}/{n} and both roots match; "
-                             f"{rt} retried ask{'' if rt == 1 else 's'} (no answer had left the enclave); every request rebuilt with the seal "
-                             f"block's hash by scorer {check_info['pin'][:12]}… (task {check_info['task']}) equals the signed one, so every ask "
-                             f"came after the seal"
-                             + (f"; {u} unreadable answer{'' if u == 1 else 's'}" if u is not None else "") + f"; {lock}; {detail}")
+                extra["unreadable"] = u
+            gc.append(("asked once", "pass", f"all {n} answers asked once inside an OutLayer TDX enclave by asker {asked_info['pin'][:12]}… in "
+                       f"{asked_info['project']} (aggregate task {asked_info['task']}): total {r['total_score']}/{n} and both roots match; "
+                       f"{rt} retried ask{'' if rt == 1 else 's'} (no answer had left the enclave); every request rebuilt with the seal "
+                       f"block's hash by scorer {check_info['pin'][:12]}… (task {check_info['task']}) equals the signed one, so every ask "
+                       f"came after the seal"
+                       + (f"; {u} unreadable answer{'' if u == 1 else 's'}" if u is not None else "") + f"; {lock}; {detail}"))
 
-        for step in (attest, registry, sample, tee_remote, ground_remote, asked_remote):
-            online(step)
+        def run_group(fn):
+            gc, gw, gd, extra = [], [], [], {}
+            try:
+                fn(gc, gw, gd, extra)
+            except Refused as e:
+                return gc, gw, gd, e, extra
+            except (near.RpcError, requests.RequestException, RuntimeError) as e:
+                gd.append(("evidence_unavailable", str(e)[:300]))
+            return gc, gw, gd, None, extra
+
+        groups = [attest, registry_and_sample]
+        if tee_info is not None:
+            groups.append(tee_remote)
+        if ground_info is not None:
+            groups.append(ground_remote)
+        if asked_info is not None and check_info is not None:
+            groups.append(asked_remote)
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            outcomes = list(pool.map(run_group, groups))
+        for _gc, _gw, _gd, refused_exc, _extra in outcomes:
+            if refused_exc is not None:
+                raise refused_exc
+        for gc, gw, gd, _refused_exc, extra in outcomes:
+            checks.extend(gc)
+            warnings.extend(gw)
+            deferred.extend(gd)
+            if "trace" in extra:
+                trace = extra["trace"]
+            if "unreadable" in extra:
+                counted["unreadable"] = extra["unreadable"]
     except Refused as e:
         code, _, where = str(e).partition(":")
         return out("REFUSED", code, f"field {where}" if where else None)
@@ -573,8 +645,6 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
 
 
 def _check_sig_text(sig: dict, text: str) -> str | None:
-    from eth_account import Account
-    from eth_account.messages import encode_defunct
     try:
         rec = Account.recover_message(encode_defunct(text=text), signature=sig["signature"])
     except (ValueError, TypeError, KeyError):
