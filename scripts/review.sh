@@ -12,18 +12,18 @@ step() { printf '\n== %s\n' "$1"; }
 
 step "1/5 verify the real certificates (expect VERIFIED for each)"
 tmp=$(mktemp -d)
-workers=${FUIN_REVIEW_WORKERS:-3}  # independent network-bound checks, a batch at a time: public RPCs throttle bursts
-started=0; printed=0; certs=(examples/cert-*.json)
-flush() {  # wait for the running batch, then print its results in order
-  wait
-  while [ $printed -lt $started ]; do
-    c=${certs[$printed]}
-    if [ "$(cat "$tmp/$(basename "$c").rc")" -eq 0 ]; then head -1 "$tmp/$(basename "$c").out"
-    else cat "$tmp/$(basename "$c").out"; fail=1; fi  # the whole report, so an outage names the service that failed
-    printed=$((printed + 1))
-  done
-}
+workers=${FUIN_REVIEW_WORKERS:-3}  # independent network-bound checks, rolling worker pool: public RPCs throttle bursts
+certs=(examples/cert-*.json)
+pids=()
 for c in "${certs[@]}"; do
+  while [ "${#pids[@]}" -ge "$workers" ]; do
+    next_pids=()
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then next_pids+=("$pid"); fi
+    done
+    pids=("${next_pids[@]}")
+    [ "${#pids[@]}" -lt "$workers" ] || sleep 0.5
+  done
   # a public service's rate limit is an outage, not a verdict: CAN'T CERTIFY evidence_unavailable is retried after a pause
   ( out="$tmp/$(basename "$c").out"
     for try in 1 2 3 4; do  # the one live archival testnet RPC throttles for minutes: back off 1, 2, then 3 minutes
@@ -32,10 +32,14 @@ for c in "${certs[@]}"; do
       break
     done
     echo $rc > "$tmp/$(basename "$c").rc" ) &
-  started=$((started + 1))
-  if [ $((started % workers)) -eq 0 ]; then flush; else sleep 2; fi  # stagger the starts within a batch
+  pids+=($!)
+  sleep 1  # gentle stagger between starts
 done
-flush
+wait
+for c in "${certs[@]}"; do
+  if [ "$(cat "$tmp/$(basename "$c").rc")" -eq 0 ]; then head -1 "$tmp/$(basename "$c").out"
+  else cat "$tmp/$(basename "$c").out"; fail=1; fi  # the whole report, so an outage names the service that failed
+done
 rm -rf "$tmp"
 
 step "2/5 tamper fixtures (expect every line 'ok')"
@@ -59,29 +63,39 @@ if command -v cargo >/dev/null; then
 else
   echo "cargo not found: skipped (install Rust to run them)"
 fi
-# The canonical scorer build runs in a digest-pinned Linux image, so any host with Docker gets the same bytes.
+# The canonical scorer and asker builds run in parallel in a digest-pinned Linux image, sharing a cached Cargo registry.
 pin=$(python3 -c 'import json;print(json.load(open("policy/tee-v2.json"))["current"])')
 if docker info >/dev/null 2>&1; then
-  # A build that can't complete (image pull, crate download, disk) is skipped; only a completed build with another hash fails.
-  if out=$(tee/build-docker.sh 2>/dev/null) && built=$(printf '%s\n' "$out" | tail -1 | cut -d' ' -f1) && [ ${#built} -eq 64 ]; then
-    if [ "$built" = "$pin" ]; then echo "TEE scorer rebuilt with tee/build-docker.sh: sha256 $built = the current pin in policy/tee-v2.json"
-    else echo "TEE scorer rebuilt as $built, pin is $pin"; fail=1; fi
-  else
-    echo "TEE scorer rebuild skipped: tee/build-docker.sh could not complete (image pull, network or disk), not counted as a failure"
-  fi
+  dtmp=$(mktemp -d)
+  ( if out=$(tee/build-docker.sh 2>/dev/null) && built=$(printf '%s\n' "$out" | tail -1 | cut -d' ' -f1) && [ ${#built} -eq 64 ]; then
+      if [ "$built" = "$pin" ]; then echo "TEE scorer rebuilt with tee/build-docker.sh: sha256 $built = the current pin in policy/tee-v2.json" > "$dtmp/scorer.out"; echo 0 > "$dtmp/scorer.rc"
+      else echo "TEE scorer rebuilt as $built, pin is $pin" > "$dtmp/scorer.out"; echo 1 > "$dtmp/scorer.rc"; fi
+    else
+      echo "TEE scorer rebuild skipped: tee/build-docker.sh could not complete (image pull, network or disk), not counted as a failure" > "$dtmp/scorer.out"; echo 0 > "$dtmp/scorer.rc"
+    fi ) &
   # Each asker in a locked project must rebuild from ask/ too: its code can never change, so it has to be this code.
+  aidx=0
   while read -r apin acommit; do
     [ -n "$apin" ] || continue
-    # a shallow clone (CI) lacks the asker's recorded commit: fetch just that commit
+    aidx=$((aidx + 1))
+    # a shallow clone (CI) lacks the asker's recorded commit: fetch just that commit before launching parallel builds
     [ -z "$acommit" ] || git cat-file -e "$acommit^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$acommit" 2>/dev/null || true
-    if out=$(ask/build-docker.sh $acommit 2>/dev/null) && built=$(printf '%s\n' "$out" | tail -1 | cut -d' ' -f1) && [ ${#built} -eq 64 ]; then
-      if [ "$built" = "$apin" ]; then echo "Asker rebuilt with ask/build-docker.sh at its recorded commit $acommit: sha256 $built = a pinned asker in policy/tee-v2.json"
-      else echo "Asker rebuilt as $built, pin is $apin"; fail=1; fi
-    else
-      echo "Asker rebuild skipped: ask/build-docker.sh could not complete (image pull, network or disk), not counted as a failure"
-    fi
+    ( if out=$(ask/build-docker.sh "$acommit" 2>/dev/null) && built=$(printf '%s\n' "$out" | tail -1 | cut -d' ' -f1) && [ ${#built} -eq 64 ]; then
+        if [ "$built" = "$apin" ]; then echo "Asker rebuilt with ask/build-docker.sh at its recorded commit $acommit: sha256 $built = a pinned asker in policy/tee-v2.json" > "$dtmp/asker-$aidx.out"; echo 0 > "$dtmp/asker-$aidx.rc"
+        else echo "Asker rebuilt as $built, pin is $apin" > "$dtmp/asker-$aidx.out"; echo 1 > "$dtmp/asker-$aidx.rc"; fi
+      else
+        echo "Asker rebuild skipped: ask/build-docker.sh could not complete (image pull, network or disk), not counted as a failure" > "$dtmp/asker-$aidx.out"; echo 0 > "$dtmp/asker-$aidx.rc"
+      fi ) &
   done < <(python3 -c 'import json
 for a in json.load(open("policy/tee-v2.json")).get("askers", []): print(a["wasm_sha256"], a.get("commit", ""))')
+  wait
+  cat "$dtmp/scorer.out"
+  [ "$(cat "$dtmp/scorer.rc")" -eq 0 ] || fail=1
+  for k in $(seq 1 "$aidx"); do
+    cat "$dtmp/asker-$k.out"
+    [ "$(cat "$dtmp/asker-$k.rc")" -eq 0 ] || fail=1
+  done
+  rm -rf "$dtmp"
 else
   echo "TEE scorer and asker rebuilds skipped: need Docker (tee/build-docker.sh, ask/build-docker.sh)"
 fi
