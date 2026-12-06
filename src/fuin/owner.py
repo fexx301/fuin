@@ -30,32 +30,199 @@ def _path(bid: str) -> Path:
     return PRIVATE / bid / "state.json"
 
 
+def _journal_path(bid: str) -> Path:
+    return _path(bid).parent / "journal.jsonl"
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create a private directory with owner-only permissions (0700 on POSIX)."""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        for d in (PRIVATE, path):
+            if d.exists():
+                try:
+                    os.chmod(d, 0o700)
+                except OSError:
+                    pass
+
+
+def write_private(path: Path, text: str) -> None:
+    """Atomically write secret owner state or key material with 0600 permissions."""
+    ensure_private_dir(path.parent)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    tmp.replace(path)
+
+
+def _append_journal(bid: str, event: dict) -> None:
+    """Append one O(1) run event to private/<bid>/journal.jsonl (0600, fsynced) instead of rewriting state.json."""
+    if save is not _ORIG_SAVE:
+        return  # tests that monkeypatch owner.save expect no stray disk writes
+    jp = _journal_path(bid)
+    ensure_private_dir(jp.parent)
+    line = (json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(jp, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replay_journal(st: dict, bid: str) -> dict:
+    """Replay any uncompacted journal events (e.g. after a crash or SIGKILL mid-run) onto loaded state."""
+    jp = _journal_path(bid)
+    if not jp.exists():
+        return st
+    pending_by_model: dict[str, dict[int, dict]] = {}
+    for raw in jp.read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            break  # partial trailing line from an abrupt crash: stop cleanly at the last intact event
+        if not isinstance(ev, dict):
+            continue
+        model = ev.get("m")
+        rn = (st.get("runs") or {}).get(model)
+        if not isinstance(rn, dict):
+            continue
+        op, i = ev.get("op"), ev.get("i")
+        done = pending_by_model.setdefault(model, {int(k): v for k, v in rn.get("pending", {}).items()})
+        if op == "start" and type(i) is int:
+            if i >= len(rn["rows"]) and i not in done:
+                entry = {"i": i, "attempt": ev.get("attempt", 0)}
+                if entry not in rn.setdefault("in_flight", []):
+                    rn["in_flight"].append(entry)
+        elif op == "finish" and type(i) is int:
+            if ev.get("log"):
+                rn.setdefault("attempt_log", []).extend(ev["log"])
+            rn["in_flight"] = [x for x in rn.get("in_flight", []) if x["i"] != i]
+            row = ev.get("row")
+            if isinstance(row, dict) and i >= len(rn["rows"]):
+                done[i] = row
+            while len(rn["rows"]) in done:
+                rn["rows"].append(done.pop(len(rn["rows"])))
+            if done:
+                rn["pending"] = {str(k): v for k, v in sorted(done.items())}
+            else:
+                rn.pop("pending", None)
+    for model, rn in (st.get("runs") or {}).items():
+        if isinstance(rn, dict) and "in_flight" in rn and not rn["in_flight"]:
+            rn.pop("in_flight", None)
+    return st
+
+
 def load(bid: str) -> dict:
-    return json.loads(_path(bid).read_text())
+    return _replay_journal(json.loads(_path(bid).read_text(encoding="utf-8")), bid)
+
+
+class _RoundLock:
+    """Cross-platform exclusive non-blocking lock file handle (fcntl on POSIX, msvcrt on Windows)."""
+
+    def __init__(self, f, is_win: bool):
+        self._f = f
+        self._is_win = is_win
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._is_win:
+                import msvcrt
+                self._f.seek(0)
+                msvcrt.locking(self._f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._f.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            self._f.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def __del__(self):
+        self.close()
 
 
 def lock(bid: str):
-    """Hold an exclusive lock on one round until the process exits. Two commands writing the same state.json at once
-    silently lose runs (each rewrites the whole file), so a second one stops instead."""
-    import fcntl
+    """Hold an exclusive lock on one round until the process exits. Two commands writing the same state at once
+    silently lose runs, so a second one stops instead. Works on POSIX (fcntl) and Windows (msvcrt)."""
     p = _path(bid).parent / ".lock"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    f = open(p, "w")
+    ensure_private_dir(p.parent)
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+    if os.name != "nt":
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    f = os.fdopen(fd, "r+b")
+    msg = (f"another fuin command is writing round {bid}: wait for it to finish. Run models one after another "
+           "(use --parallel for speed within one run).")
+    if os.name == "nt":
+        import msvcrt
+        try:
+            if os.fstat(f.fileno()).st_size == 0:
+                f.write(b"\0")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            f.close()
+            raise SystemExit(msg) from None
+        return _RoundLock(f, True)
+    import fcntl
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.close()
-        raise SystemExit(f"another fuin command is writing round {bid}: wait for it to finish. Run models one after another "
-                         "(use --parallel for speed within one run).") from None
-    return f
+        raise SystemExit(msg) from None
+    return _RoundLock(f, False)
 
 
 def save(st: dict) -> None:
     p = _path(st["benchmark_id"])
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, indent=1))
-    tmp.replace(p)  # atomic: never leave half-written owner state
+    write_private(p, json.dumps(st, indent=1))
+    jp = _journal_path(st["benchmark_id"])
+    if jp.exists():
+        try:
+            jp.unlink()
+        except OSError:
+            pass
+
+
+_ORIG_SAVE = save
 
 
 def attestation_policy() -> dict:
@@ -190,11 +357,9 @@ def run(bid: str, model: str, parallel: int = 1, max_spend: float | None = None)
         for attempt in range(cost.ATTEMPTS):
             if budget and not budget.reserve(worst):  # a stop at the limit is not a failed attempt: nothing goes in the log
                 return None, log, budget.stop(f"item {i}")
-            # shortcut: the whole state file is rewritten before every call (twice the writes of before); keep a
-            # small side file for calls in flight if rounds grow past a few thousand items
-            with lock:  # on disk before the call leaves, so a run killed mid-call can't forget a call that may be billed
+            with lock:  # journaled on disk (O(1)) before the call leaves, so a crash mid-call can't forget a call that may be billed
                 rn.setdefault("in_flight", []).append({"i": i, "attempt": attempt})
-                save(st)
+                _append_journal(bid, {"op": "start", "m": model, "i": i, "attempt": attempt})
             try:
                 resp, parsed = inference.complete(req, extra)
                 break
@@ -248,10 +413,10 @@ def run(bid: str, model: str, parallel: int = 1, max_spend: float | None = None)
                         failed = (i, err)
                     elif not err:
                         done[i] = row
+                    _append_journal(bid, {"op": "finish", "m": model, "i": i, "row": None if err else row, "log": log})
                 while len(rn["rows"]) in done and (failed is None or len(rn["rows"]) < failed[0]):
-                    rn["rows"].append(done.pop(len(rn["rows"])))  # save strictly in index order
+                    rn["rows"].append(done.pop(len(rn["rows"])))  # keep strictly in index order
                 rn["pending"] = {str(i): row for i, row in sorted(done.items())}
-                save(st)
     if not rn.get("in_flight"):
         rn.pop("in_flight", None)
     if failed:

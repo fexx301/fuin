@@ -211,14 +211,15 @@ def fetch_record(tx: str) -> dict:
 
 def keygen(owner: str, sc: dict | None = None) -> dict:
     """One in-TEE keypair per scorer build and owner; the sealed secret only that build, called by `owner`, can open."""
+    from fuin import owner as owner_mod
     sc = sc or current_scorer()
-    path = Path("private") / f"tee-key-{owner}-{sc['wasm_sha256'][:12]}.json"
+    path = owner_mod.PRIVATE / f"tee-key-{owner}-{sc['wasm_sha256'][:12]}.json"
     if path.exists():
         return json.loads(path.read_text())
     tx, input_data, out = execute(owner, {"mode": "keygen"}, sc)
     key = {"owner": owner, "wasm_sha256": sc["wasm_sha256"], "pub": out["pub"], "sealed": out["sealed"],
            "transaction_hash": tx, "input_data": input_data, "output": out, "record": fetch_record(tx)}
-    path.write_text(json.dumps(key, indent=1))
+    owner_mod.write_private(path, json.dumps(key, indent=1))
     return key
 
 

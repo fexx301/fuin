@@ -4,11 +4,15 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+dist/
 target/
+contract/target/
 private/
 
-# TEE scorer build output
+# TEE scorer and asker build outputs
 tee/target/
 tee/dist/
-.fuin-cache/
+ask/target/
 ask/dist/
+.fuin-cache/
+site/vendor/node_modules/

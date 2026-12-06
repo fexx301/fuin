@@ -91,6 +91,10 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ask-check", help="enclave-asked round: have the TEE rebuild every request with the true seal block hash")
     p.add_argument("--id", required=True); p.add_argument("--model", required=True); p.add_argument("--out", default="examples")
     p.add_argument("--host", required=True, choices=["fastfs", "gist"])
+    p = sub.add_parser("ask-setup", help="encrypt and store your NEAR AI API key as an OutLayer secret for the locked asker project")
+    p.add_argument("--owner", required=True, help="NEAR account that will run `fuin ask`")
+    p.add_argument("--project", default=None, help="OutLayer asker project (default: latest pinned asker in policy/tee-v2.json)")
+    p.add_argument("--dry-run", action="store_true", help="encrypt a dummy key and print storage deposit without storing anything")
     return ap
 
 
@@ -109,6 +113,9 @@ def main(argv=None) -> int:
         caps = {m: s["max_tokens"] for m, s in st["policy"]["models"].items()}
         print("\n".join(cost.estimate([r["item"]["question"] for r in st["items"]], caps, mode) + cost.measured(st)))
         return 0
+    if a.cmd == "ask-setup":
+        from fuin import asker
+        return asker.setup_secret(a.owner, a.project, dry_run=a.dry_run)
     held = owner.lock(a.id) if a.cmd in ("run", "commit", "close", "tee-score", "tee-ground", "reveal", "ask", "ask-check", "evaluate") else None  # noqa: F841 (held until exit)
     return evaluate(a) if a.cmd == "evaluate" else _dispatch(a)
 
