@@ -31,6 +31,8 @@ if "review before use" in seg.split(")")[0]:
     sys.exit(f"release_policy: {latest} is still a draft (its note says 'review before use'); review it first")
 if f'"{latest.name}"' not in Path("src/fuin/owner.py").read_text():
     sys.exit(f"release_policy: src/fuin/owner.py ATTESTATION_POLICY does not point at {latest.name}")
+if f"**Attestation policy v{n}:**" in Path("CHANGELOG.md").read_text():
+    sys.exit(f"release_policy: CHANGELOG already lists attestation policy v{n}: it has been released")
 if not list(Path("evidence").glob(f"*-attestation-policy-v{n}")):
     sys.exit(f"release_policy: no evidence/*-attestation-policy-v{n}/ review note")
 cur = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
