@@ -92,12 +92,21 @@ def _append_journal(bid: str, event: dict) -> None:
 
 
 def _replay_journal(st: dict, bid: str) -> dict:
-    """Replay any uncompacted journal events (e.g. after a crash or SIGKILL mid-run) onto loaded state."""
+    """Replay any uncompacted journal events (e.g. after a crash or SIGKILL mid-run) onto loaded state.
+    Idempotent across crashes between replacing state.json and unlinking journal.jsonl."""
+    applied = st.pop("_journal_applied", None)
     jp = _journal_path(bid)
     if not jp.exists():
         return st
+    raw_bytes = jp.read_bytes()
+    if (isinstance(applied, dict) and type(applied.get("len")) is int and applied["len"] >= 0
+            and len(raw_bytes) >= applied["len"]
+            and hashlib.sha256(raw_bytes[:applied["len"]]).hexdigest() == applied.get("sha256")):
+        raw_bytes = raw_bytes[applied["len"]:]
+    if not raw_bytes:
+        return st
     pending_by_model: dict[str, dict[int, dict]] = {}
-    for raw in jp.read_text(encoding="utf-8").splitlines():
+    for raw in raw_bytes.decode("utf-8", errors="replace").splitlines():
         raw = raw.strip()
         if not raw:
             continue
@@ -211,15 +220,26 @@ def lock(bid: str):
     return _RoundLock(f, False)
 
 
-def save(st: dict) -> None:
-    p = _path(st["benchmark_id"])
-    write_private(p, json.dumps(st, indent=1))
-    jp = _journal_path(st["benchmark_id"])
+def _unlink_journal(jp: Path) -> None:
     if jp.exists():
         try:
             jp.unlink()
         except OSError:
             pass
+
+
+def save(st: dict) -> None:
+    p = _path(st["benchmark_id"])
+    jp = _journal_path(st["benchmark_id"])
+    # Record the exact journal prefix already compacted into `st`, so a crash between replacing state.json
+    # and unlinking journal.jsonl never replays already-applied rows or attempt_log entries.
+    payload = {k: v for k, v in st.items() if k != "_journal_applied"}
+    if jp.exists():
+        jbytes = jp.read_bytes()
+        if jbytes:
+            payload["_journal_applied"] = {"len": len(jbytes), "sha256": hashlib.sha256(jbytes).hexdigest()}
+    write_private(p, json.dumps(payload, indent=1))
+    _unlink_journal(jp)
 
 
 _ORIG_SAVE = save
