@@ -160,6 +160,51 @@ def test_journal_crash_recovery_replays_in_flight_rows_and_ignores_torn_tail(tmp
     assert "in_flight" not in final and not jp.exists()
 
 
+def test_journal_replay_is_idempotent_on_crash_between_state_write_and_unlink(tmp_path, monkeypatch):
+    """If the process crashes after atomically replacing state.json and before unlinking journal.jsonl,
+    reloading must NOT re-extend attempt_log or duplicate rows (and still replays any later suffix)."""
+    _seed_state(tmp_path, monkeypatch, n=4)
+    flaky = {1}
+
+    class CrashAfterWrite(BaseException):
+        pass
+
+    def complete(req, extra=None):
+        q = json.loads(req)["messages"][0]["content"]
+        i = int(q[1:q.index("?")])
+        if i in flaky:
+            flaky.discard(i)
+            raise requests.ConnectionError("transient blip")
+        body = json.dumps({"id": f"c{i}", "choices": [{"finish_reason": "stop", "message": {"content": str(i)}}]}).encode()
+        return body, json.loads(body)
+
+    monkeypatch.setattr(inference, "complete", complete)
+    monkeypatch.setattr(inference, "fetch_signature", lambda cid, m: {"text": cid})
+    monkeypatch.setattr(inference, "check_signature", lambda *a: None)
+    monkeypatch.setattr(owner, "_unlink_journal", lambda jp: (_ for _ in ()).throw(CrashAfterWrite("died before unlink")))
+
+    with pytest.raises(CrashAfterWrite):
+        owner.run("bench1", "m", parallel=2)
+
+    jp = owner._journal_path("bench1")
+    assert owner._path("bench1").exists() and jp.exists()
+
+    # Repeated loads with the un-unlinked journal still on disk must never duplicate attempt_log or rows!
+    for _ in range(3):
+        st = owner.load("bench1")
+        assert "_journal_applied" not in st
+        rn = st["runs"]["m"]
+        assert [r["i"] for r in rn["rows"]] == [0, 1, 2, 3]
+        assert len(rn["attempt_log"]) == 1 and rn["attempt_log"][0]["i"] == 1
+        assert "in_flight" not in rn and "pending" not in rn
+
+    # If a new event is appended to the lingering journal before cleanup, ONLY that new suffix is replayed
+    owner._append_journal("bench1", {"op": "finish", "m": "m", "i": 3, "row": None, "log": [{"i": 3, "attempt": 0, "error": "suffix"}]})
+    st2 = owner.load("bench1")
+    assert len(st2["runs"]["m"]["attempt_log"]) == 2
+    assert st2["runs"]["m"]["attempt_log"][-1]["error"] == "suffix"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits only")
 def test_private_files_and_dirs_have_strict_0600_and_0700_permissions(tmp_path, monkeypatch):
     _seed_state(tmp_path, monkeypatch, n=2)
