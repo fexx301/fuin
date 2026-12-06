@@ -26,10 +26,14 @@ def all_services_down(monkeypatch):
     def report_down(*a, **k):
         return {"model": "", "signing_address": "", "outcome": ("cant_certify", "evidence_unavailable")}
 
+    def quote_down(*a, **k):
+        raise RuntimeError("Intel collateral unavailable (test)")
+
     for name in ("rpc", "view", "code_hash", "block", "final_height", "select_seed_block", "tx_receipt", "access_key_count"):
         monkeypatch.setattr(near, name, down)
     monkeypatch.setattr(attestation, "is_tee_model", catalog_down)
     monkeypatch.setattr(attestation, "check_report", report_down)
+    monkeypatch.setattr(attestation, "verify_quote", quote_down)
     monkeypatch.setattr(provenance, "trace", down)
 
 
