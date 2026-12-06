@@ -26,6 +26,10 @@ const smallOk = dataSize < 250 * 1024;
 console.log(`${smallOk ? 'ok  ' : 'FAIL'} site/data.js is compact summary (${Math.round(dataSize / 1024)} KB, lazy certs in site/certs/)`);
 fails += !smallOk;
 
+const rpcCfgOk = F.rpc === 'https://archival-rpc.testnet.fastnear.com' && !('rpc_fallback' in F);
+console.log(`${rpcCfgOk ? 'ok  ' : 'FAIL'} page data uses FastNEAR archival RPC with no deprecated near.org fallback (${F.rpc})`);
+fails += !rpcCfgOk;
+
 let metaOk = 0, metaTotal = 0;
 for (const r of F.rounds) for (const e of r.certs) {
   metaTotal++;
@@ -103,7 +107,7 @@ const base = loadCert(baseEntry);
     }
     throw new Error('offline rpc');
   };
-  const offlineCfg = { ...cfg('VERIFIED'), rpc: 'http://127.0.0.1:9', rpcFallback: [], rpcAttempts: 1, rpcRetryMs: 0,
+  const offlineCfg = { ...cfg('VERIFIED'), rpc: 'http://127.0.0.1:9', rpcAttempts: 1, rpcRetryMs: 0,
     attestationPolicy: { version: 'test', models: { [c1.run.model_id]: { [ch]: { os_image_hash: rep0.info.os_image_hash, os_measurements: [osM] } } } } };
   const r1 = await V.verify(c1, offlineCfg);
   const c2 = clone(c1), cma2 = c2.run.model_report.model_attestations[0].compose_manager_attestation;
@@ -117,8 +121,155 @@ const base = loadCert(baseEntry);
   fails += !ok;
 }
 
+// 4. Browser RPC retry/backoff parity: throttled-then-OK (honoring Retry-After), exhausted retries -> evidence_unavailable, tampered cert while RPC is down -> REFUSED
+{
+  const origDcap = ctx.Dcap, origFetch = globalThis.fetch;
+  const mkHdrs = (o = {}) => ({ get: (k) => o[k.toLowerCase()] ?? null });
+  const mockRpcResult = (cert, method, params) => {
+    const { registry: reg, benchmark: b, run: r, audit: a } = cert;
+    if (method === 'query') {
+      if (params.request_type === 'view_account') return { code_hash: reg.code_hash };
+      if (params.request_type === 'view_access_key_list') return { keys: [] };
+      if (params.request_type === 'call_function' && params.method_name === 'get_benchmark') {
+        const runs = a.round_runs.map((rr) => ({
+          model_id: rr.model_id, run_index: rr.run_index, run_root: rr.run_root, total_score: rr.total_score,
+          commit_height: rr.model_id === r.model_id && rr.run_index === r.run_index ? r.commit_height : b.seal_height + 1,
+        }));
+        const rec = { owner: reg.owner, benchmark_id: b.id, root: b.root, n: b.n, policy_hash: b.policy_hash, models: b.models, seal_height: b.seal_height, close_height: a.close_height, runs };
+        return { result: Array.from(new TextEncoder().encode(JSON.stringify(rec))) };
+      }
+    }
+    if (method === 'EXPERIMENTAL_tx_status') {
+      const txMap = {
+        [b.seal_tx]: ['seal', b.seal_block_hash, { benchmark_id: b.id, root: b.root, n: b.n, policy_hash: b.policy_hash, models: b.models }],
+        [r.commit_tx]: ['commit_run', 'CommitBlockHash111111111111111111111111111111', { benchmark_id: b.id, model_id: r.model_id, run_root: r.run_root, total_score: r.total_score }],
+        [a.close_tx]: ['close_round', a.close_block_hash, { benchmark_id: b.id }],
+      };
+      const [mname, bhash, args] = txMap[params.tx_hash];
+      const rid = 'rcpt-' + mname;
+      const action = { FunctionCall: { method_name: mname, args: btoa(JSON.stringify(args)) } };
+      return {
+        transaction: { actions: [action] },
+        transaction_outcome: { outcome: { receipt_ids: [rid] } },
+        receipts: [],
+        receipts_outcome: [{ id: rid, block_hash: bhash, outcome: { executor_id: reg.account, status: { SuccessValue: '' } } }],
+      };
+    }
+    if (method === 'block') {
+      const bid = params.block_id;
+      if (bid == null) return { header: { height: a.seed_height + 10, hash: 'FinalHash11111111111111111111111111111111111', prev_height: a.seed_height + 9 } };
+      if (bid === b.seal_block_hash || bid === b.seal_height) return { header: { height: b.seal_height, hash: b.seal_block_hash, prev_height: b.seal_height - 1 } };
+      if (bid === 'CommitBlockHash111111111111111111111111111111') return { header: { height: r.commit_height, hash: bid, prev_height: r.commit_height - 1 } };
+      if (bid === a.close_block_hash || bid === a.close_height) return { header: { height: a.close_height, hash: a.close_block_hash, prev_height: a.close_height - 1 } };
+      if (bid === a.seed_height || bid === a.seed_block_hash) return { header: { height: a.seed_height, hash: a.seed_block_hash, prev_height: a.close_height + 1 } };
+    }
+    throw new Error('unexpected mock rpc: ' + method + ' ' + JSON.stringify(params));
+  };
+
+  // 4a. Direct rpc() retry sequence honoring Retry-After on the same FastNEAR endpoint
+  V.resetCaches();
+  const seenUrls = [], sleeps = [];
+  const seq = [
+    { status: 429, headers: mkHdrs({ 'retry-after': '5' }), json: async () => ({}) },
+    { status: 200, headers: mkHdrs(), json: async () => ({ jsonrpc: '2.0', error: { code: -429, message: 'TOO_MANY_REQUESTS' } }) },
+    { status: 503, headers: mkHdrs({ 'retry-after': '7' }), json: async () => ({}) },
+    new Error('socket hang up'),
+    { status: 200, headers: mkHdrs(), json: async () => ({ jsonrpc: '2.0', result: { ok: 1 } }) },
+  ];
+  V.configureRpc({ rpcAttempts: 6, rpcRetryMs: 600, rpcSleep: async (ms) => { sleeps.push(ms); } });
+  globalThis.fetch = async (url) => {
+    seenUrls.push(String(url));
+    const nxt = seq.shift();
+    if (nxt instanceof Error) throw nxt;
+    return nxt;
+  };
+  const rpcRes = await V.rpc(F.rpc, 'block', { finality: 'final' });
+  const rpcSeqOk = rpcRes && rpcRes.ok === 1 && seenUrls.length === 5 && seenUrls.every((u) => u === F.rpc)
+    && JSON.stringify(sleeps) === JSON.stringify([5000, 2000, 7000, 4800]);
+  console.log(`${rpcSeqOk ? 'ok  ' : 'FAIL'} browser rpc retries same FastNEAR endpoint and honors Retry-After (sleeps=${JSON.stringify(sleeps)})`);
+  fails += !rpcSeqOk;
+
+  // 4b. Full verify(): throttled-then-OK -> VERIFIED; exhausted retries -> CANT_CERTIFY evidence_unavailable naming FUIN_TESTNET_RPC; tampered cert while RPC is down -> REFUSED
+  const fakeCompose = 'services:\n  s:\n    image: nearaidev/vllm@sha256:' + 'a'.repeat(64) + '\n    command: vllm serve Qwen/Qwen3.8-27B --served-model-name Qwen/Qwen3.8-27B --revision 12345678\n';
+  const goodSha = V.hex(await V.sha256(new TextEncoder().encode(fakeCompose)));
+  const cMock = clone(base);
+  delete cMock.run.evidence.tee_score;
+  const rep0 = cMock.run.model_report.model_attestations[0];
+  const cma = rep0.compose_manager_attestation;
+  cma.actions = [{ action: 'compose_up', tag: 'v1', commit: '1'.repeat(40), file: 'prod/a.yaml', file_sha256: goodSha, services: ['s'] }];
+  const ah = V.hex(await V.sha256(new TextEncoder().encode(V.jcs(cma.actions))));
+  cma.actions_hash = ah; cma.report_data = ah + cMock.run.preflight_nonce;
+  const ch = V.hex(await V.sha256(new TextEncoder().encode(rep0.info.tcb_info.app_compose)));
+  const signer = rep0.signing_address.toLowerCase().replace(/^0x/, '');
+  let rt = new Uint8Array(48);
+  for (const ev of rep0.event_log) {
+    if (ev.imr !== 3) continue;
+    const le = new Uint8Array(4); new DataView(le.buffer).setUint32(0, ev.event_type, true);
+    const enc = new TextEncoder(), u = (s) => Uint8Array.from(s.match(/../g) || [], (x) => parseInt(x, 16));
+    const cat = (ps) => { const o = new Uint8Array(ps.reduce((n, p) => n + p.length, 0)); let off = 0; for (const p of ps) { o.set(p, off); off += p.length; } return o; };
+    const d = new Uint8Array(await crypto.subtle.digest('SHA-384', cat([le, enc.encode(':' + ev.event + ':'), u(ev.event_payload)])));
+    rt = new Uint8Array(await crypto.subtle.digest('SHA-384', cat([rt, d])));
+  }
+  const entryPol = Object.values(F.attestation_policy.models[cMock.run.model_id])[0];
+  const osM = entryPol.os_measurements[0];
+  const tdBase = { ...osM, td_attributes: '0000000000000000', mr_config_id: '01' + ch + '00'.repeat(15), rt_mr3: V.hex(rt) };
+  const modelRd = signer.padEnd(64, '0') + cMock.run.preflight_nonce;
+  let activeRd = cma.report_data;
+  ctx.Dcap = {
+    collateral: async () => ({ tcb_info: JSON.stringify({ nextUpdate: '2099-01-01T00:00:00Z' }), pck_certificate_chain: 'orig' }),
+    verify: (quote) => ({ status: 'UpToDate', advisory_ids: [], report: { TD10: { ...tdBase, report_data: V.hex(quote) === rep0.intel_quote ? modelRd : activeRd } } }),
+  };
+  const mockPolicy = { version: 'test', models: { [cMock.run.model_id]: { [ch]: { os_image_hash: rep0.info.os_image_hash, os_measurements: [osM] } } } };
+
+  // Throttled-then-OK full verify
+  V.resetCaches();
+  const counts = new Map(), fullUrls = [], fullSleeps = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('raw.githubusercontent.com')) return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(fakeCompose).buffer };
+    fullUrls.push(String(url));
+    const body = JSON.parse(opts.body);
+    const k = body.method + ':' + JSON.stringify(body.params);
+    const n = counts.get(k) || 0; counts.set(k, n + 1);
+    if (n === 0) return { status: 429, headers: mkHdrs({ 'retry-after': '3' }), json: async () => ({}) };
+    if (n === 1) return { status: 503, headers: mkHdrs(), json: async () => ({}) };
+    return { status: 200, headers: mkHdrs(), json: async () => ({ jsonrpc: '2.0', result: mockRpcResult(cMock, body.method, body.params) }) };
+  };
+  const vRecov = await V.verify(cMock, { ...cfg('VERIFIED'), rpc: F.rpc, rpcAttempts: 5, rpcRetryMs: 600, rpcSleep: async (ms) => { fullSleeps.push(ms); }, attestationPolicy: mockPolicy });
+  const recovOk = vRecov.outcome === 'VERIFIED' && fullUrls.every((u) => u === F.rpc) && fullSleeps.includes(3000);
+  console.log(`${recovOk ? 'ok  ' : 'FAIL'} browser full verify recovers from HTTP 429 + 503 on FastNEAR (outcome=${vRecov.outcome}, rpcCalls=${fullUrls.length})`);
+  fails += !recovOk;
+
+  // Exhausted retries -> CANT_CERTIFY evidence_unavailable naming FUIN_TESTNET_RPC
+  V.resetCaches();
+  let exhaustedCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('raw.githubusercontent.com')) return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(fakeCompose).buffer };
+    exhaustedCalls++;
+    return { status: 429, headers: mkHdrs({ 'retry-after': '2' }), json: async () => ({}) };
+  };
+  const vDown = await V.verify(cMock, { ...cfg('VERIFIED'), rpc: F.rpc, rpcAttempts: 4, rpcRetryMs: 600, rpcSleep: async () => {}, attestationPolicy: mockPolicy });
+  const downOk = vDown.outcome === 'CANT_CERTIFY' && vDown.code === 'evidence_unavailable'
+    && String(vDown.detail || '').includes('FUIN_TESTNET_RPC') && exhaustedCalls >= 4;
+  console.log(`${downOk ? 'ok  ' : 'FAIL'} browser exhausted RPC retries give CANT_CERTIFY evidence_unavailable naming FUIN_TESTNET_RPC (${vDown.outcome} ${vDown.code})`);
+  fails += !downOk;
+
+  // Tampered cert (parallel attestation refusal) while RPC exhausts retries with 429 -> REFUSED
+  V.resetCaches();
+  const cBad = clone(cMock);
+  cBad.run.model_report.model_attestations[0].compose_manager_attestation.actions[0].file_sha256 = '0'.repeat(64);
+  const badAh = V.hex(await V.sha256(new TextEncoder().encode(V.jcs(cBad.run.model_report.model_attestations[0].compose_manager_attestation.actions))));
+  cBad.run.model_report.model_attestations[0].compose_manager_attestation.actions_hash = badAh;
+  cBad.run.model_report.model_attestations[0].compose_manager_attestation.report_data = activeRd = badAh + cBad.run.preflight_nonce;
+  const vBad = await V.verify(cBad, { ...cfg('VERIFIED'), rpc: F.rpc, rpcAttempts: 4, rpcRetryMs: 600, rpcSleep: async () => {}, attestationPolicy: mockPolicy });
+  const badOk = vBad.outcome === 'REFUSED' && vBad.code === 'attestation_invalid';
+  console.log(`${badOk ? 'ok  ' : 'FAIL'} browser tampered cert still REFUSED while RPC is exhausting 429 retries (${vBad.outcome} ${vBad.code})`);
+  fails += !badOk;
+
+  ctx.Dcap = origDcap; globalThis.fetch = origFetch; V.resetCaches();
+}
+
 const check = async (name, cert, want, net = true, over = {}) => {
-  const c = { ...cfg('VERIFIED'), rpc: net ? F.rpc : 'http://127.0.0.1:9', rpcFallback: net ? F.rpc_fallback : [], pccs: net ? F.pccs : 'http://127.0.0.1:9', ...(net ? {} : { rpcAttempts: 1, rpcRetryMs: 0, collateralRetryMs: 0 }), ...over };
+  const c = { ...cfg('VERIFIED'), rpc: net ? F.rpc : 'http://127.0.0.1:9', pccs: net ? F.pccs : 'http://127.0.0.1:9', ...(net ? {} : { rpcAttempts: 1, rpcRetryMs: 0, collateralRetryMs: 0 }), ...over };
   const verdict = (res) => res.outcome + (res.code ? ' ' + res.code : '') + (res.outcome === 'VERIFIED' && cert.run.evidence && cert.run.evidence.tee_score && res.tee !== 'live' ? ' (TEE not checked)' : '') + (res.outcome === 'VERIFIED' && cert.run.evidence && cert.run.evidence.tee_ground && res.ground !== 'live' ? ' (answer keys not checked)' : '') + (res.outcome === 'VERIFIED' && cert.run.evidence && cert.run.evidence.tee_asked && res.tee !== 'live' ? ' (asked once not checked)' : '') + (res.outcome === 'VERIFIED' && res.trace !== 'live' ? ' (trace not checked)' : '');
   let got = verdict(await V.verify(cert, c)), retries = 0;
   while (net && got === 'CANT_CERTIFY evidence_unavailable' && want !== got && retries < 2) {

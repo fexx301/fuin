@@ -203,7 +203,6 @@ def main() -> None:
         "generated_utc": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "registry": near.REGISTRY,
         "rpc": near.NETWORKS["testnet"],
-        "rpc_fallback": [u for u in near.ARCHIVAL if u != near.NETWORKS["testnet"]],
         "supported": {"protocol": P.PROTOCOL, "template": P.TEMPLATE, "privacy": P.PRIVACY, "sampler": P.SAMPLER,
                       "allowed_settings": sorted(P.ALLOWED_SETTINGS),
                       "scorers": {name: sha for (name, sha) in P.SCORERS},

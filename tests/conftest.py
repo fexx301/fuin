@@ -13,7 +13,6 @@ def _no_rpc_cache(monkeypatch):
     provenance._SLSA_MEM.clear()
     near._MEM_CACHE.clear()
     near._TTL_CACHE.clear()
-    near._DEPRECATED_UNTIL.clear()
     near._RPC_NEXT_AT = 0.0
     near._RPC_COOLDOWN_UNTIL = 0.0
     near._RPC_CUR_INTERVAL = near._RPC_MIN_INTERVAL
