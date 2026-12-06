@@ -1,8 +1,9 @@
-/* Fūin page: dot-art hero, rotating seal, interactive verifier, results, revealed-sample explorer. */
+/* Fūin page: dot-art hero, rotating seal, Web Worker interactive verifier, lazy certificates, results, explorer. */
 (function () {
   'use strict';
   const HERO = window.FUIN_HERO;
-  let F = null, V = null;  // set once data.js and verify.js have loaded (see boot)
+  let F = null;  // summary data from site/data.js (see boot)
+  const CERT_CACHE = new Map(), CERT_INFLIGHT = new Map();
   const $ = (s, el = document) => el.querySelector(s);
   // fires once a block's top is in the upper two-thirds of the screen; a share-visible threshold never fires
   // when the block is taller than the screen (the stacked console on a phone is ~2,000 px)
@@ -14,8 +15,8 @@
     return el;
   };
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const sleep = (ms) => new Promise((r) => setTimeout(r, reduced ? 0 : ms));
   const short = (m) => m.split('/').pop();
+  const b64Bytes = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
   // long lists open short: the first n children show, and one button reveals the rest
   function clamp(box, n, what) {
     if (box.nextElementSibling && box.nextElementSibling.classList.contains('more')) box.nextElementSibling.remove();
@@ -53,15 +54,12 @@
       dpr = Math.min(devicePixelRatio || 1, 2); W = cv.clientWidth;
       const scale = W < 760 ? 1.9 : 1.3, bw = W * scale, cw = bw / cols, ch = cw * (36.437 / 19.313), bh = rows.length * ch;
       const sealPx = Math.max(78, Math.min(150, W * 0.085));
-      // the hands sit in the space CSS reserves above the copy (--hands-h); hands and copy are centred as one group,
-      // and a short screen grows the hero instead of overlapping them
       const art = Math.max(bh, sealPx), gap = Math.max(24, Math.min(44, innerHeight * 0.045));
       cv.parentElement.style.setProperty('--hands-h', Math.round(art + gap) + 'px');
-      H = cv.clientHeight;  // read after --hands-h: the hero may have grown
+      H = cv.clientHeight;
       cv.width = W * dpr; cv.height = H * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0);
       const top = $('.hero-copy').offsetTop - gap - (art + bh) / 2;
-      band = { cw, ch, off: W / 2 - HERO.hands.gap.x * bw, h: bh, top };  // the seal sits on the page's centre line, where the copy is centred
-      // pull the hands in: fingertip gap ≈ 1.6 seal widths, whatever the screen size
+      band = { cw, ch, off: W / 2 - HERO.hands.gap.x * bw, h: bh, top };
       const mid = cols / 2; let lt = 0, rt = cols;
       rows.forEach((r) => [...r].forEach((c, i) => { if (c !== ' ') { if (i < mid && i > lt) lt = i; if (i >= mid && i < rt) rt = i; } }));
       band.shift = Math.max(0, ((rt - lt) * cw - sealPx * 1.6) / 2);
@@ -76,7 +74,6 @@
       const size = sealPx;
       tilt.style.setProperty('--coin', size + 'px'); tilt.style.left = coinXY.x + 'px'; tilt.style.top = coinXY.y + 'px';
     }
-    // fingertips, for the occasional seal-ink spark travelling into the seal
     const tips = () => {
       const mid = cols / 2; let L = [0, 0], R = [cols, 0];
       rows.forEach((r, j) => [...r].forEach((c, i) => { if (c === ' ') return; if (i < mid && i > L[0]) L = [i, j]; if (i >= mid && i < R[0]) R = [i, j]; }));
@@ -84,9 +81,9 @@
     };
     let fingertips = [];
     let last = 0, t0 = performance.now();
-    function frame(now, once) {  // `once`: paint a single frame without starting another loop
+    function frame(now, once) {
       const t = (now - t0) / 1000;
-      const lit = document.documentElement.dataset.theme === 'light';  // the same dots, inked for a light page
+      const lit = document.documentElement.dataset.theme === 'light';
       cx.fillStyle = lit ? '#f6f3ec' : '#161616'; cx.fillRect(0, 0, W, H);
       for (const d of dust) { d.y -= d.v; d.x += Math.sin(t * 0.3 + d.a * 9) * 0.08; if (d.y < -4) { d.y = H + 4; d.x = Math.random() * W; }
         cx.fillStyle = `rgba(${lit ? '120,116,106' : '112,112,110'},${0.25 + 0.25 * Math.sin(t * 1.3 + d.a * 20)})`; cx.fillRect(d.x, d.y, d.s, d.s); }
@@ -108,10 +105,10 @@
       if (!once && !reduced && visible) requestAnimationFrame(frame);
     }
     let painted = false;
-    let visible = true;  // stop drawing ~5,000 dots per frame once the hero is off-screen
+    let visible = true;
     new IntersectionObserver((es) => { const was = visible; visible = es[0].isIntersecting; if (visible && !was && !reduced) requestAnimationFrame(frame); }).observe(cv);
     addEventListener('resize', () => { layout(); fingertips = tips(); if (reduced) frame(performance.now()); });
-    addEventListener('fuin-theme', () => frame(performance.now(), true));  // repaint now, also when the animation is paused
+    addEventListener('fuin-theme', () => frame(performance.now(), true));
     cv.addEventListener('pointermove', (e) => {
       const r = cv.getBoundingClientRect(); mouse = { x: e.clientX - r.left, y: e.clientY - r.top };
       const rx = ((mouse.y - coinXY.y) / H) * -28, ry = ((mouse.x - coinXY.x) / W) * 36;
@@ -122,36 +119,103 @@
     layout(); fingertips = tips(); requestAnimationFrame(frame);
   }
 
-  /* ---------------- diagnose (port of src/fuin/diagnose.py) ---------------- */
-  const NUMS = /[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g;
-  function lenient(item, content) {
-    const text = content.replace(/(?<=\d)[,_](?=\d)/g, '');
-    if (item.answer_type === 'numeric') { const n = [...new Set(text.match(NUMS) || [])]; return n.length === 1 && V.scoreText(item, n[0], true) === 1; }
-    const norm = text.replace(/[`*"'()]/g, ' ').toLowerCase();
-    return [item.answer, ...(item.accept || [])].some((w) => new RegExp(`(?<![\\w:.])${w.replace(/\(\)$/, '').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`).test(norm));
+  /* ---------------- verifier transport: dedicated Web Worker with file:// fallback ---------------- */
+  let verifier = null;
+  function loadScript(src) {
+    return new Promise((res, rej) => { const el = document.createElement('script'); el.src = src; el.onload = res; el.onerror = rej; document.body.append(el); });
   }
-  function classify(x, score) {
-    if (score === 1) return 'correct';
-    let ch; try { ch = JSON.parse(new TextDecoder().decode(V.b64(x.response_b64))).choices[0]; } catch { return 'wrong'; }
-    const content = (ch.message.content || '').trim();
-    if (!content && ch.finish_reason === 'length') return 'cut';
-    return lenient(x.item, content) ? 'format' : 'wrong';
+  async function initMainThreadVerifier() {
+    if (!window.FuinVerify) {
+      await Promise.all([loadScript('vendor/noble.js'), loadScript('vendor/yaml.js'), loadScript('verify.js')]);
+    }
+    if (!window.Dcap && !window.DcapReady) window.DcapReady = loadScript('vendor/dcap.js');
+    return {
+      mode: 'main',
+      verify: (cert, cfg, onStep) => window.FuinVerify.verify(cert, cfg, onStep),
+      signText: async (text) => window.Noble.signText(text),
+    };
   }
-  const answerOf = (x) => { try { return (JSON.parse(new TextDecoder().decode(V.b64(x.response_b64))).choices[0].message.content || '').trim(); } catch { return ''; } };
-  const breakdown = (cert) => { const sc = Object.fromEntries(cert.run.items.map((i) => [i.i, i.score])); const o = { correct: 0, wrong: 0, format: 0, cut: 0 }; for (const x of cert.audit.reveals) o[classify(x, sc[x.i])]++; return o; };
-  const served = (e) => [...new Set(((e.recorded && e.recorded.trace && e.recorded.trace.services) || []).map((s) => s.model_path).filter(Boolean))].join(', ');
+  async function initVerifier() {
+    if (!/^https?:$/.test(location.protocol) || typeof Worker === 'undefined') return initMainThreadVerifier();
+    try {
+      const w = new Worker('worker.js');
+      let seq = 0;
+      const inflight = new Map();
+      await new Promise((resolve, reject) => {
+        const onInit = (ev) => {
+          if (ev.data && ev.data.type === 'ready') { w.removeEventListener('message', onInit); w.removeEventListener('error', onErr); resolve(); }
+        };
+        const onErr = (e) => { w.removeEventListener('message', onInit); w.removeEventListener('error', onErr); reject(e); };
+        w.addEventListener('message', onInit);
+        w.addEventListener('error', onErr);
+      });
+      w.addEventListener('message', (ev) => {
+        const m = ev.data || {};
+        const job = inflight.get(m.id);
+        if (!job) return;
+        if (m.type === 'step') { if (job.onStep) job.onStep(m.step, m.state, m.detail, m.label); return; }
+        inflight.delete(m.id);
+        if (m.type === 'done' || m.type === 'signed') job.resolve(m.result);
+        else job.reject(new Error(m.message || 'worker error'));
+      });
+      return {
+        mode: 'worker',
+        verify: (cert, cfg, onStep) => new Promise((resolve, reject) => {
+          const id = ++seq;
+          inflight.set(id, { resolve, reject, onStep });
+          w.postMessage({ id, type: 'verify', cert, cfg });
+        }),
+        signText: (text) => new Promise((resolve, reject) => {
+          const id = ++seq;
+          inflight.set(id, { resolve, reject });
+          w.postMessage({ id, type: 'signText', text });
+        }),
+      };
+    } catch {
+      return initMainThreadVerifier();
+    }
+  }
+  async function ensureVerifier() {
+    if (!verifier) verifier = initVerifier();
+    return verifier;
+  }
 
-  /* ---------------- evidence links, pressed state ---------------- */
-  // Known disclosure per round: direct reveals plus items disclosed indirectly (docs/RESULTS.md "Disclosure").
+  /* ---------------- lazy certificate loading ---------------- */
+  async function loadCert(entry) {
+    if (entry.cert) return entry.cert;
+    const key = entry.cert_file;
+    if (CERT_CACHE.has(key)) return CERT_CACHE.get(key);
+    if (CERT_INFLIGHT.has(key)) return CERT_INFLIGHT.get(key);
+    const p = fetch(key).then(async (r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${key}`);
+      const cert = await r.json();
+      CERT_CACHE.set(key, cert);
+      return cert;
+    }).finally(() => CERT_INFLIGHT.delete(key));
+    CERT_INFLIGHT.set(key, p);
+    return p;
+  }
+
+  /* ---------------- evidence links, metadata helpers, pressed state ---------------- */
   const DISCLOSURE = { 'near-dev-60-r1': { revealed: 23, indirect: 1 }, 'near-dev-60-r2': { revealed: 23, indirect: 0 }, 'near-dev-300-r3': { revealed: 28, indirect: 0 } };
   const TX = 'https://testnet.nearblocks.io/txns/';
-  function evidenceLinks(entry, c) {
+  const served = (e) => [...new Set(((e.recorded && e.recorded.services) || []).map((s) => s.model_path).filter(Boolean))].join(', ');
+  const modeLabel = (m) => m === 'asked' ? 'asked once' : m === 'tee' ? 'TEE-scored' : 'sampled';
+  const modeFromCert = (c) => {
+    const m = c && c.benchmark && c.benchmark.policy && c.benchmark.policy.audit && c.benchmark.policy.audit.mode;
+    return m === F.supported.tee_asked ? 'asked' : m === F.supported.tee_audit ? 'tee' : 'sampled';
+  };
+  const zeroRevealCert = (c) => modeFromCert(c) !== 'sampled';
+  function evidenceLinks(entry, cert) {
     const a = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text);
     const out = [];
+    const seal = (entry && entry.seal_tx) || (cert && cert.benchmark && cert.benchmark.seal_tx);
+    const commit = (entry && entry.commit_tx) || (cert && cert.run && cert.run.commit_tx);
+    const close = (entry && entry.close_tx) || (cert && cert.audit && cert.audit.close_tx);
     if (entry && entry.file) out.push(a('https://github.com/fexx301/fuin/blob/main/' + entry.file, 'certificate'), ' · ');
-    if (c.benchmark && c.benchmark.seal_tx) out.push(a(TX + c.benchmark.seal_tx, 'seal tx'), ' · ');
-    if (c.run && c.run.commit_tx) out.push(a(TX + c.run.commit_tx, 'commit tx'), ' · ');
-    if (c.audit && c.audit.close_tx) out.push(a(TX + c.audit.close_tx, 'close tx'));
+    if (seal) out.push(a(TX + seal, 'seal tx'), ' · ');
+    if (commit) out.push(a(TX + commit, 'commit tx'), ' · ');
+    if (close) out.push(a(TX + close, 'close tx'));
     return out;
   }
   function press(group, btn) { group.querySelectorAll('.chip').forEach((x) => { x.classList.toggle('on', x === btn); if (x.hasAttribute('aria-pressed')) x.setAttribute('aria-pressed', String(x === btn)); }); }
@@ -169,44 +233,43 @@
   ];
   const clone = (x) => JSON.parse(JSON.stringify(x));
   const utf8b64 = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
-  let current = null, running = 0, gpuRecorded = false;  // gpuRecorded: this run has the CLI's recorded NRAS result
+  let current = null, running = 0, gpuRecorded = false;
   const CHEATS = [
-    ['Edit an answer', 'Rewrites a revealed answer after the model signed it.', (c) => {
-      const x = c.audit.reveals[0], j = JSON.parse(new TextDecoder().decode(V.b64(x.response_b64)));
+    ['Edit an answer', 'Rewrites a revealed answer after the model signed it.', async (c) => {
+      const x = c.audit.reveals[0], j = JSON.parse(new TextDecoder().decode(b64Bytes(x.response_b64)));
       const was = j.choices[0].message.content; j.choices[0].message.content = was === c.audit.reveals[0].item.answer ? 'unknown' : x.item.answer;
       x.response_b64 = utf8b64(JSON.stringify(j)); return `audit.reveals[0] answer: ${JSON.stringify(String(was).slice(0, 30))} → ${JSON.stringify(j.choices[0].message.content)}`; }, 'reveals'],
-    ['Inflate the score', 'Adds one point to the published total.', (c) => { const was = c.run.total_score; c.run.total_score++; return `run.total_score: ${was} → ${c.run.total_score}`; }],
-    ['Change a sealed question', 'Edits a question after the seal.', (c) => { c.audit.reveals[0].item.question = c.audit.reveals[0].item.question.replace(/\?/, '? (edited)'); return `audit.reveals[0].item.question: "…? (edited)"`; }, 'reveals'],
-    ['Sign with another key', 'Re-signs an answer, validly, with a key that is not the model\'s attested key.', (c) => {
-      const it = c.run.items[0], s = window.Noble.signText(it.signature.text), was = it.signature.signing_address;
+    ['Inflate the score', 'Adds one point to the published total.', async (c) => { const was = c.run.total_score; c.run.total_score++; return `run.total_score: ${was} → ${c.run.total_score}`; }],
+    ['Change a sealed question', 'Edits a question after the seal.', async (c) => { c.audit.reveals[0].item.question = c.audit.reveals[0].item.question.replace(/\?/, '? (edited)'); return `audit.reveals[0].item.question: "…? (edited)"`; }, 'reveals'],
+    ['Sign with another key', 'Re-signs an answer, validly, with a key that is not the model\'s attested key.', async (c) => {
+      const it = c.run.items[0], vf = await ensureVerifier(), s = await vf.signText(it.signature.text), was = it.signature.signing_address;
       it.signature.signature = s.signature; it.signature.signing_address = s.address; return `run.items[0] signer: ${was.slice(0, 10)}… → ${s.address.slice(0, 10)}… (fresh key)`; }],
-    ['Cherry-pick the audit', 'Replaces the sample with items the owner prefers.', (c) => { const was = c.audit.indices.slice(0, 4); c.audit.indices = [...Array(c.audit.k).keys()]; return `audit.indices: [${was}, …] → [${c.audit.indices.slice(0, 4)}, …]`; }, 'reveals'],
-    ['Forge the TDX quote', 'Flips one byte of the Intel TDX quote that attests the model\'s signing key.', (c) => {
+    ['Cherry-pick the audit', 'Replaces the sample with items the owner prefers.', async (c) => { const was = c.audit.indices.slice(0, 4); c.audit.indices = [...Array(c.audit.k).keys()]; return `audit.indices: [${was}, …] → [${c.audit.indices.slice(0, 4)}, …]`; }, 'reveals'],
+    ['Forge the TDX quote', 'Flips one byte of the Intel TDX quote that attests the model\'s signing key.', async (c) => {
       const r0 = c.run.model_report.model_attestations[0], q = r0.intel_quote, k = q.length - 200;
       r0.intel_quote = q.slice(0, k) + (q[k] === '0' ? '1' : '0') + q.slice(k + 1); return `run.model_report…intel_quote: one byte flipped at offset ${k / 2}`; }],
-    ['Relabel as GPT', 'Claims a non-TEE gateway model produced the answers.', (c) => { const was = c.run.model_id; c.run.model_id = 'openai/gpt-5.5'; return `run.model_id: ${was} → openai/gpt-5.5`; }],
-    ['Edit the TEE total', 'Raises the total the TEE reported, so it is no longer the output OutLayer attested.', (c) => {
+    ['Relabel as GPT', 'Claims a non-TEE gateway model produced the answers.', async (c) => { const was = c.run.model_id; c.run.model_id = 'openai/gpt-5.5'; return `run.model_id: ${was} → openai/gpt-5.5`; }],
+    ['Edit the TEE total', 'Raises the total the TEE reported, so it is no longer the output OutLayer attested.', async (c) => {
       const o = c.run.evidence.tee_score.output, was = o.total; o.total++; return `run.evidence.tee_score.output.total: ${was} → ${o.total}`; }, 'tee'],
-    ['Forge the TEE task', 'Changes the OutLayer task id; the Intel-signed quote binds the original task hash.', (c) => {
+    ['Forge the TEE task', 'Changes the OutLayer task id; the Intel-signed quote binds the original task hash.', async (c) => {
       const rec = c.run.evidence.tee_score.record, was = rec.task_id; rec.task_id++; return `run.evidence.tee_score.record.task_id: ${was} → ${rec.task_id}`; }, 'tee'],
   ];
-  const zeroReveal = (c) => !!(c && c.benchmark && c.benchmark.policy && c.benchmark.policy.audit && [F.supported.tee_audit, F.supported.tee_asked].includes(c.benchmark.policy.audit.mode));
-  const askedRound = (c) => zeroReveal(c) && c.benchmark.policy.audit.mode === F.supported.tee_asked;
-  const modeName = (c) => askedRound(c) ? 'asked once' : zeroReveal(c) ? 'TEE-scored' : 'sampled';  // the three kinds of round, as the page explains them
-  const encrypted = (c) => !!(c && c.benchmark && c.benchmark.policy && c.benchmark.policy.request && c.benchmark.policy.request.template === F.supported.template_v3);
-  const canCheat = (c, need) => !need || (need === 'reveals' ? !!(c.audit && c.audit.reveals && c.audit.reveals.length) : !!(c.run && c.run.evidence && c.run.evidence.tee_score));
+  const canCheat = (e, need) => {
+    if (!need) return true;
+    if (e.cert) return need === 'reveals' ? !!(e.cert.audit && e.cert.audit.reveals && e.cert.audit.reveals.length) : !!(e.cert.run && e.cert.run.evidence && e.cert.run.evidence.tee_score);
+    return need === 'reveals' ? !!e.has_reveals : !!e.has_tee_score;
+  };
   function renderChecks() {
     const ul = $('#checks'); ul.innerHTML = '';
     for (const [id, name, where] of STEPS) ul.append(h('li', { id: 'ck-' + id }, h('span', { class: 'ic', 'aria-hidden': 'true' }), h('div', { class: 'nm' }, name, h('small', {}, where), h('span', { class: 'st' }, '')), h('div', { class: 'dt' }, '')));
   }
-  async function onStep(id, state, detail, label) {
+  function onStep(id, state, detail, label) {
     const li = $('#ck-' + id); if (!li) return;
     li.className = state === 'running' ? 'active running' : state;
     $('.ic', li).textContent = state === 'pass' ? '✓' : state === 'fail' ? '✕' : state === 'info' || state === 'skip' ? '!' : state === 'na' ? '–' : '';
     $('.st', li).textContent = id === 'attestation' && state === 'pass' ? `TDX checked now · GPU ${gpuRecorded ? 'recorded' : 'not checked'}`
       : label || ({ pass: 'checked now', fail: 'failed', info: 'recorded evidence', skip: 'not checked', na: "doesn't apply", running: '' }[state] ?? '');
     if (detail) $('.dt', li).textContent = detail;
-    await sleep(state === 'running' ? 260 : 90);
   }
   function stamp(res) {
     const s = $('#stamp'); s.className = 'stamp';
@@ -222,64 +285,91 @@
   }
   function recordedLine(entry, tampered) {
     if (!entry || !entry.recorded || tampered) return null;
-    const ch = Object.fromEntries((entry.recorded.checks || []).map(([n, , d]) => [n, d]));
-    return ch.attestation && ch['deployment trace'] ? `${ch.attestation.replace(/ under attestation-v\d+/, '')}; deployment traced${ch['build provenance'] ? ((entry.recorded.warnings || []).some((w) => /build provenance/.test(w)) ? '; build provenance verified for some serving images (SLSA)' : '; serving image build provenance verified (SLSA)') : ''}${ch['tee score'] ? '; every answer scored in a TEE' : ''}` : null;
+    return entry.recorded.line || null;
   }
-  function head(entry, cert) {  // title and evidence links, shown before the first check runs so the panel has no empty band
-    const r = cert.run || {}, b = cert.benchmark || {};
-    $('#certTitle').textContent = `${short(r.model_id || '?')} · ${b.id || 'uploaded certificate'}`;
+  function head(entry, cert) {
+    const model = (entry && entry.model_id) || (cert && cert.run && cert.run.model_id) || '?';
+    const bid = (entry && entry.round_id) || (cert && cert.benchmark && cert.benchmark.id) || 'uploaded certificate';
+    const score = entry && entry.total_score != null ? entry.total_score : (cert && cert.run ? cert.run.total_score : '?');
+    const n = (entry && entry.n) || (cert && cert.benchmark && cert.benchmark.n) || '?';
+    const runIdx = entry && entry.run_index != null ? entry.run_index : (cert && cert.run ? cert.run.run_index : '?');
+    $('#certTitle').textContent = `${short(model)} · ${bid}`;
     const meta = $('#certMeta'); meta.innerHTML = '';
-    meta.append(`committed ${r.total_score}/${b.n} · run ${r.run_index} · `, ...evidenceLinks(entry, cert));
+    meta.append(`committed ${score}/${n} · run ${runIdx} · `, ...evidenceLinks(entry, cert));
   }
   async function run(entry, mutate) {
     const id = ++running;
     gpuRecorded = !!recordedLine(entry, !!mutate);
     current = entry;
-    const cert = clone(entry.cert);
-    let note = '';
-    if (mutate) note = mutate(cert);
-    const diff = $('#diff'); diff.classList.toggle('show', !!note); diff.textContent = note ? 'Tampered: ' + note : '';
-    head(entry, cert);
+    const diff = $('#diff'); diff.classList.remove('show'); diff.textContent = '';
+    head(entry, entry.cert);
     renderChecks(); $('#stamp').className = 'stamp';
-    const res = await V.verify(cert, { supported: F.supported, attested: F.attested_models, registry: F.registry, rpc: F.rpc, rpcFallback: F.rpc_fallback, pccs: F.pccs, attestationPolicy: F.attestation_policy, tee: F.tee, recorded: recordedLine(entry, !!mutate) },
-      (i, st, d) => (id === running ? onStep(i, st, d) : null));
-    // optional evidence a certificate doesn't carry: grey ("na") when the round's kind doesn't call for it, amber when a zero-reveal round lacks it
-    const ev = (cert.run && cert.run.evidence) || {}, zr = zeroReveal(cert);
-    if (id === running && !ev.tee_score) await (ev.tee_asked
-      ? onStep('tee', 'na', 'an asked-once round: the TEE scored each answer as it asked it (see "Every answer asked once, in a TEE" below)')
-      : onStep('tee', zr ? 'skip' : 'na', 'this certificate carries no TEE score', zr ? '' : 'not included'));
-    if (id === running && !ev.tee_ground) await onStep('ground', zr ? 'skip' : 'na', 'this certificate carries no answer-key check', zr ? '' : 'not included');
-    if (id === running && !ev.tee_asked) await onStep('asked', 'na', 'the owner made the model calls in this round; only an asked-once round has a TEE make them');
-    if (id === running) stamp(res);
+    let rawCert;
+    try {
+      if (!entry.cert) onStep('schema', 'running', 'downloading certificate…');
+      rawCert = await loadCert(entry);
+    } catch (e) {
+      if (id !== running) return;
+      diff.classList.add('show');
+      diff.textContent = location.protocol === 'file:'
+        ? 'Cannot lazy-load certificates from file://. Serve site/ over HTTP (e.g. python3 -m http.server -d site) or drop a cert.json file.'
+        : `Could not load certificate: ${e.message || e}`;
+      onStep('schema', 'fail', 'certificate fetch failed');
+      return;
+    }
+    if (id !== running) return;
+    const cert = clone(rawCert);
+    let note = '';
+    if (mutate) note = await mutate(cert);
+    if (id !== running) return;
+    diff.classList.toggle('show', !!note); diff.textContent = note ? 'Tampered: ' + note : '';
+    head(entry, cert);
+    const vf = await ensureVerifier();
+    if (id !== running) return;
+    const res = await vf.verify(cert, {
+      supported: F.supported, attested: F.attested_models, registry: F.registry,
+      rpc: F.rpc, rpcFallback: F.rpc_fallback, pccs: F.pccs,
+      attestationPolicy: F.attestation_policy, tee: F.tee, recorded: recordedLine(entry, !!mutate),
+    }, (stepId, st, d, lbl) => { if (id === running) onStep(stepId, st, d, lbl); });
+    if (id !== running) return;
+    const ev = (cert.run && cert.run.evidence) || {}, zr = zeroRevealCert(cert);
+    if (!ev.tee_score) {
+      if (ev.tee_asked) onStep('tee', 'na', 'an asked-once round: the TEE scored each answer as it asked it (see "Every answer asked once, in a TEE" below)');
+      else onStep('tee', zr ? 'skip' : 'na', 'this certificate carries no TEE score', zr ? '' : 'not included');
+    }
+    if (!ev.tee_ground) onStep('ground', zr ? 'skip' : 'na', 'this certificate carries no answer-key check', zr ? '' : 'not included');
+    if (!ev.tee_asked) onStep('asked', 'na', 'the owner made the model calls in this round; only an asked-once round has a TEE make them');
+    stamp(res);
   }
   function picker() {
     const list = $('#certList');
     const all = [];
     for (const rd of F.rounds) for (const e of rd.certs) {
-      const btn = h('button', { class: 'cert-btn', 'aria-pressed': 'false' }, h('span', { class: 'm' }, short(e.cert.run.model_id)), h('span', { class: 's' }, `${e.cert.run.total_score}/${e.cert.benchmark.n}`),
-        h('span', { class: 'r' }, `round ${rd.id.slice(-1)} · ${modeName(e.cert)}` + (encrypted(e.cert) ? ' · encrypted' : '') + ` · ${rd.cap.toLocaleString('en')} tokens`));
+      e.round_id = rd.id;
+      const btn = h('button', { class: 'cert-btn', 'aria-pressed': 'false' }, h('span', { class: 'm' }, short(e.model_id)), h('span', { class: 's' }, `${e.total_score}/${e.n}`),
+        h('span', { class: 'r' }, `round ${rd.id.slice(-1)} · ${modeLabel(e.mode)}` + (e.encrypted ? ' · encrypted' : '') + ` · ${rd.cap.toLocaleString('en')} tokens`));
       btn.dataset.file = e.file; btn.addEventListener('click', () => select(btn, e)); list.append(btn); all.push([btn, e]);
     }
-    const hb = h('button', { class: 'cert-btn' }, h('span', { class: 'm' }, 'Answer slipped into the prompt'), h('span', { class: 's' }, '1/1'),
+    const hb = h('button', { class: 'cert-btn' }, h('span', { class: 'm' }, 'Answer slipped into the prompt'), h('span', { class: 's' }, `${F.hint.total_score}/${F.hint.n}`),
       h('span', { class: 'r' }, 'real round, signed and committed'));
-    hb.addEventListener('click', () => select(hb, { cert: F.hint.cert, recorded: null, file: F.hint.file })); $('#hintList').append(hb);
+    hb.dataset.file = F.hint.file;
+    hb.addEventListener('click', () => select(hb, F.hint)); $('#hintList').append(hb);
     const cheat = $('#cheat');
     CHEATS.forEach(([label, tip, fn, need]) => { const c = h('button', { class: 'chip', title: tip, 'aria-pressed': 'false' }, label); if (need) { c.dataset.need = need; c.dataset.tip = tip; } c.addEventListener('click', () => { press(cheat, c); run(current, fn); }); cheat.append(c); });
-    // a cheat that edits reveals or TEE evidence needs a certificate that has them
-    const fit = (e) => cheat.querySelectorAll('[data-need]').forEach((b) => { b.disabled = !canCheat(e.cert, b.dataset.need); b.title = b.disabled ? 'not applicable: this certificate has none' : b.dataset.tip; });
+    const fit = (e) => cheat.querySelectorAll('[data-need]').forEach((b) => { b.disabled = !canCheat(e, b.dataset.need); b.title = b.disabled ? 'not applicable: this certificate has none' : b.dataset.tip; });
     const reset = h('button', { class: 'chip reset' }, 'Reset'); reset.addEventListener('click', () => { press(cheat, null); run(current); }); cheat.append(reset);
     const again = h('button', { class: 'chip reset' }, 'Run again'); again.addEventListener('click', () => run(current)); cheat.append(again);
     function select(btn, e) { document.querySelectorAll('.cert-btn').forEach((x) => { x.classList.remove('on'); x.setAttribute('aria-pressed', 'false'); }); btn.classList.add('on'); btn.setAttribute('aria-pressed', 'true'); press(cheat, null); fit(e); run(e); }
     const file = $('#file'), drop = $('#drop');
     drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); file.click(); } });
-    const load = async (f) => { try { const c = JSON.parse(await f.text()); document.querySelectorAll('.cert-btn').forEach((x) => x.classList.remove('on')); fit({ cert: c }); run({ cert: c, recorded: null }); } catch { $('#diff').classList.add('show'); $('#diff').textContent = 'That file is not JSON.'; } };
-    file.addEventListener('change', () => file.files[0] && load(file.files[0]));
+    const loadUploaded = async (f) => { try { const c = JSON.parse(await f.text()); document.querySelectorAll('.cert-btn').forEach((x) => x.classList.remove('on')); const entry = { cert: c, recorded: null }; fit(entry); run(entry); } catch { $('#diff').classList.add('show'); $('#diff').textContent = 'That file is not JSON.'; } };
+    file.addEventListener('change', () => file.files[0] && loadUploaded(file.files[0]));
     drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
     drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-    drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && load(e.dataTransfer.files[0]); });
+    drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && loadUploaded(e.dataTransfer.files[0]); });
     // start verifying the headline certificate when the console scrolls into view
-    current = all[0][1]; all[0][0].classList.add('on'); fit(current); renderChecks();
-    head(current, current.cert);
+    current = all[0][1]; all[0][0].classList.add('on'); all[0][0].setAttribute('aria-pressed', 'true'); fit(current); renderChecks();
+    head(current, null);
     new IntersectionObserver((es, o) => { if (es[0].isIntersecting) { o.disconnect(); run(current); } }, ONSCREEN).observe($('.stage'));
   }
 
@@ -287,22 +377,22 @@
   function results() {
     const box = $('#rounds');
     for (const rd of F.rounds) {
-      const n = rd.certs[0].cert.benchmark.n, dis = DISCLOSURE[rd.id] || { revealed: rd.certs[0].cert.audit.reveals.length, indirect: 0 }, known = dis.revealed + dis.indirect;
-      const zr = zeroReveal(rd.certs[0].cert);
+      const n = rd.n, dis = DISCLOSURE[rd.id] || { revealed: rd.reveals_count, indirect: 0 }, known = dis.revealed + dis.indirect;
+      const zr = rd.mode !== 'sampled';
       const card = h('div', { class: 'panel round' }, h('h3', {}, rd.id), h('div', { class: 'meta' }, zr
-        ? `${rd.cap}-token cap · reasoning on · nothing revealed: all ${n} hidden, ` + (askedRound(rd.certs[0].cert) ? 'every question asked and scored by a TEE, which made the model calls itself: one answer kept each, retries counted' : 'every answer scored inside a TEE') + (encrypted(rd.certs[0].cert) ? '; questions and answers end-to-end encrypted, never seen by NEAR\'s gateway' : '')
+        ? `${rd.cap}-token cap · reasoning on · nothing revealed: all ${n} hidden, ` + (rd.mode === 'asked' ? 'every question asked and scored by a TEE, which made the model calls itself: one answer kept each, retries counted' : 'every answer scored inside a TEE') + (rd.encrypted ? '; questions and answers end-to-end encrypted, never seen by NEAR\'s gateway' : '')
         : `${rd.cap}-token cap · reasoning on · ${dis.revealed} revealed` + (dis.indirect ? ` + ${dis.indirect} indirectly disclosed` : '') + ` · ${n - known} of ${n} hidden`));
       for (const e of rd.certs) {
-        const c = e.cert, bd = breakdown(c), pct = (100 * c.run.total_score) / c.benchmark.n;
+        const bd = e.breakdown, pct = (100 * e.total_score) / e.n;
         const bar = h('i'); bar.dataset.w = pct + '%';
         card.append(h('div', { class: 'bar-row' },
-          h('div', { class: 'top' }, h('div', {}, h('div', { class: 'name' }, c.run.model_id), h('div', { class: 'served' }, 'served as ' + (served(e) || '—'))), h('div', { class: 'score' }, c.run.total_score, h('small', {}, '/' + c.benchmark.n))),
+          h('div', { class: 'top' }, h('div', {}, h('div', { class: 'name' }, e.model_id), h('div', { class: 'served' }, 'served as ' + (served(e) || '—'))), h('div', { class: 'score' }, e.total_score, h('small', {}, '/' + e.n))),
           h('div', { class: 'bar' }, bar),
-          h('div', { class: 'pills' }, ...(zr ? [h('span', { class: 'pill' }, 'nothing revealed')] : [h('span', { class: 'pill' }, `revealed ${c.audit.reveals.length}:`), h('span', { class: 'pill ok' }, `${bd.correct} correct`), h('span', { class: 'pill bad' }, `${bd.wrong} wrong`),
+          h('div', { class: 'pills' }, ...(zr ? [h('span', { class: 'pill' }, 'nothing revealed')] : [h('span', { class: 'pill' }, `revealed ${e.reveals_count}:`), h('span', { class: 'pill ok' }, `${bd.correct} correct`), h('span', { class: 'pill bad' }, `${bd.wrong} wrong`),
             h('span', { class: 'pill fmt' }, `${bd.format} format`), h('span', { class: 'pill cut' }, `${bd.cut} cut off`)]),
-            ...(c.run.evidence && c.run.evidence.tee_score ? [h('span', { class: 'pill ok', title: 'Every answer re-scored inside an OutLayer TDX enclave from the sealed bytes; checked by fuin verify' }, `TEE ${zr ? 'scored' : 're-scored'} all ${c.benchmark.n}`)] : []),
-            ...(c.run.evidence && c.run.evidence.tee_asked ? [h('span', { class: 'pill ok', title: 'Every question asked by the asker inside an OutLayer TDX enclave, after the seal, and scored there: one answer kept per question, any retry counted; checked by fuin verify' }, `asked once in a TEE, all ${c.benchmark.n}`)] : [])),
-          h('div', { class: 'links' }, ...evidenceLinks(e, c))));
+            ...(e.has_tee_score ? [h('span', { class: 'pill ok', title: 'Every answer re-scored inside an OutLayer TDX enclave from the sealed bytes; checked by fuin verify' }, `TEE ${zr ? 'scored' : 're-scored'} all ${e.n}`)] : []),
+            ...(e.has_tee_asked ? [h('span', { class: 'pill ok', title: 'Every question asked by the asker inside an OutLayer TDX enclave, after the seal, and scored there: one answer kept per question, any retry counted; checked by fuin verify' }, `asked once in a TEE, all ${e.n}`)] : [])),
+          h('div', { class: 'links' }, ...evidenceLinks(e, null))));
       }
       box.append(card);
     }
@@ -311,60 +401,59 @@
     box.after(all); syncRounds();
     new IntersectionObserver((es, o) => { if (es[0].isIntersecting) { o.disconnect(); box.querySelectorAll('.bar i').forEach((b) => (b.style.width = b.dataset.w)); } }, ONSCREEN).observe(box);
   }
-  // One round at a time: every model in a round answered the same sealed questions, so only within a round do bars compare.
   function chart() {
     const plot = $('#vizPlot'), tip = $('#vizTip'), fig = $('#viz');
-    const wilson = (k, n) => {  // 95% score interval for a proportion
+    const wilson = (k, n) => {
       const z = 1.96, p = k / n, d = 1 + z * z / n, c = (p + z * z / (2 * n)) / d, m = (z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / d;
       return [Math.max(0, c - m), Math.min(1, c + m)];
     };
     const pc = (x) => `${Math.round(100 * x)}%`;
-    const trace = (e) => ((e.recorded && e.recorded.trace && e.recorded.trace.services) || [])[0] || null;
-    const lora = (e) => { const t = trace(e); return (t && t.adapter) || (/abliterated/i.test(e.cert.run.model_id) ? { path: 'a LoRA adapter' } : null); };
+    const trace = (e) => ((e.recorded && e.recorded.services) || [])[0] || null;
+    const lora = (e) => { const t = trace(e); return (t && t.adapter) || (/abliterated/i.test(e.model_id) ? { path: 'a LoRA adapter' } : null); };
     const label = (m) => { const s = short(m); const v = s.match(/^(.*?)-(abliterated)$/i); return v ? [v[1], 'abliterated'] : [s, '']; };
     let shown = false, cur = 0;
     const chips = $('#vizRounds');
-    const start = F.rounds.reduce((b, rd, i) => (rd.certs.length > F.rounds[b].certs.length ? i : b), 0);  // open on the round with the most models to compare
+    const start = F.rounds.reduce((b, rd, i) => (rd.certs.length > F.rounds[b].certs.length ? i : b), 0);
     F.rounds.forEach((rd, i) => {
-      const c = h('button', { class: 'chip' + (i === start ? ' on' : ''), 'aria-pressed': String(i === start) }, `Round ${rd.id.slice(-1)} · ${modeName(rd.certs[0].cert)}`);
+      const c = h('button', { class: 'chip' + (i === start ? ' on' : ''), 'aria-pressed': String(i === start) }, `Round ${rd.id.slice(-1)} · ${modeLabel(rd.mode)}`);
       c.addEventListener('click', () => { press(chips, c); draw(i); }); chips.append(c);
     });
     function hide() { tip.hidden = true; }
     function show(col, e, k, n, lo, hi) {
-      const c = e.cert, t = trace(e), ad = lora(e), log = (c.run.evidence && c.run.evidence.attempt_log) || [];
+      const t = trace(e), ad = lora(e);
       tip.replaceChildren(
         h('div', { class: 'tv' }, h('strong', {}, `${k}`), h('span', {}, ` / ${n}`), h('em', {}, pc(k / n))),
-        h('div', { class: 'tm' }, c.run.model_id),
+        h('div', { class: 'tm' }, e.model_id),
         h('dl', {},
           h('dt', {}, '95% interval'), h('dd', {}, `${pc(lo)} – ${pc(hi)}`),
           h('dt', {}, 'Served'), h('dd', {}, t ? `${short(t.model_path || '?')}${t.model_revision ? ' @' + t.model_revision.slice(0, 8) : ''}` : (served(e) || '—')),
           ...(ad ? [h('dt', {}, 'Adapter'), h('dd', {}, ad.weights ? `${short(ad.weights)}${ad.revision ? ' @' + ad.revision.slice(0, 8) : ''}` : 'LoRA, unpinned')] : []),
-          h('dt', {}, 'Scored'), h('dd', {}, c.run.evidence && c.run.evidence.tee_asked ? `all ${n} inside a TEE, one answer kept each` : c.run.evidence && c.run.evidence.tee_score ? `all ${n} inside a TEE` : `audited sample of ${c.audit.reveals.length}`),
-          h('dt', {}, 'Failed attempts'), h('dd', {}, `${log.length} (owner-reported)`)),
+          h('dt', {}, 'Scored'), h('dd', {}, e.has_tee_asked ? `all ${n} inside a TEE, one answer kept each` : e.has_tee_score ? `all ${n} inside a TEE` : `audited sample of ${e.reveals_count}`),
+          h('dt', {}, 'Failed attempts'), h('dd', {}, `${e.failed_attempts} (owner-reported)`)),
         h('div', { class: 'th' }, 'Click to verify this certificate'));
       tip.hidden = false;
       const f = fig.getBoundingClientRect(), b = col.querySelector('.fill').getBoundingClientRect(), w = tip.offsetWidth, ht = tip.offsetHeight;
-      if (plot.offsetWidth < 560) {  // rows: under the hovered row
+      if (plot.offsetWidth < 560) {
         const r = col.getBoundingClientRect();
         tip.style.left = Math.max(8, (f.width - w) / 2) + 'px'; tip.style.top = (r.bottom - f.top + 8) + 'px';
-      } else {  // columns: beside the bar, never over the header
+      } else {
         const right = b.right - f.left + 16, x = right + w < f.width - 8 ? right : b.left - f.left - w - 16;
         tip.style.left = x + 'px'; tip.style.top = Math.min(Math.max(b.top - f.top - 24, 8), f.height - ht - 8) + 'px';
       }
     }
     function draw(i) {
       cur = i; hide(); roundShown = i; syncRounds();
-      const rd = F.rounds[i], n = rd.certs[0].cert.benchmark.n, zr = zeroReveal(rd.certs[0].cert);
-      const rows = rd.certs.map((e) => ({ e, k: e.cert.run.total_score })).sort((a, b) => b.k - a.k);
+      const rd = F.rounds[i], n = rd.n, zr = rd.mode !== 'sampled';
+      const rows = rd.certs.map((e) => ({ e, k: e.total_score })).sort((a, b) => b.k - a.k);
       $('#vizTitle').textContent = `Round ${rd.id.slice(-1)}: share of ${n} sealed questions answered correctly`;
-      const c0 = rd.certs[0].cert, how = askedRound(c0) ? 'each question asked by a TEE (one answer kept, retries counted), nothing revealed' : zr ? 'every answer scored inside a TEE, nothing revealed' : 'every answer re-scored inside a TEE, a sample revealed';
-      $('#vizSub').textContent = `${rows.length} model${rows.length === 1 ? '' : 's'} on the same questions · ${modeName(c0)} round, ${rd.cap.toLocaleString('en')}-token cap · ${how} · whiskers show the 95% interval`;
+      const how = rd.mode === 'asked' ? 'each question asked by a TEE (one answer kept, retries counted), nothing revealed' : zr ? 'every answer scored inside a TEE, nothing revealed' : 'every answer re-scored inside a TEE, a sample revealed';
+      $('#vizSub').textContent = `${rows.length} model${rows.length === 1 ? '' : 's'} on the same questions · ${modeLabel(rd.mode)} round, ${rd.cap.toLocaleString('en')}-token cap · ${how} · whiskers show the 95% interval`;
       plot.replaceChildren(h('div', { class: 'grid', 'aria-hidden': 'true' }, ...[100, 75, 50, 25, 0].map((g) => h('span', { style: `--g:${g / 100}` }, h('b', {}, g + '%')))));
       plot.style.setProperty('--cols', rows.length);
       rows.forEach(({ e, k }, j) => {
-        const [lo, hi] = wilson(k, n), [name, variant] = label(e.cert.run.model_id);
+        const [lo, hi] = wilson(k, n), [name, variant] = label(e.model_id);
         const col = h('button', { class: 'col' + (lora(e) ? ' lora' : ''), style: `--v:${shown ? k / n : 0};--lo:${lo};--hi:${hi};--d:${j * 60}ms`,
-          'aria-label': `${e.cert.run.model_id}: ${k} of ${n} correct, ${pc(k / n)}; 95% interval ${pc(lo)} to ${pc(hi)}. Opens the certificate in the verifier.` },
+          'aria-label': `${e.model_id}: ${k} of ${n} correct, ${pc(k / n)}; 95% interval ${pc(lo)} to ${pc(hi)}. Opens the certificate in the verifier.` },
           h('span', { class: 'track' }, h('span', { class: 'whisker' }), h('span', { class: 'fill' }), h('span', { class: 'val' }, pc(k / n))),
           h('span', { class: 'lab' }, h('span', { class: 'n' }, name), h('span', { class: 'v' }, variant || ' ')));
         col.dataset.final = k / n;
@@ -387,29 +476,30 @@
     new IntersectionObserver((es, o) => { if (es[0].isIntersecting) { o.disconnect(); shown = true; plot.querySelectorAll('.col').forEach((c) => c.style.setProperty('--v', c.dataset.final)); } }, ONSCREEN).observe(plot);
   }
   function explorer() {
-    const RR = F.rounds.filter((rd) => rd.certs[0].cert.audit.reveals.length);  // a zero-reveal round has nothing to explore
+    const RR = F.rounds.filter((rd) => rd.reveals && rd.reveals.length);
     let ri = 0, filt = 'all';
     const tabs = $('#exRound'), fl = $('#exFilter');
     const draw = () => {
       const rd = RR[ri], qa = $('#qa'); qa.innerHTML = '';
-      const per = rd.certs.map((e) => ({ m: short(e.cert.run.model_id), sc: Object.fromEntries(e.cert.run.items.map((i) => [i.i, i.score])), rv: Object.fromEntries(e.cert.audit.reveals.map((x) => [x.i, x])) }));
-      for (const x of rd.certs[0].cert.audit.reveals) {
-        const lines = per.map((p) => {
-          const rx = p.rv[x.i], cls = classify(rx, p.sc[x.i]), full = answerOf(rx), tag = h('span', { class: 'tag ' + cls }, cls === 'cut' ? 'cut off' : cls);
-          if (cls === 'cut' && !full) return { cls, el: h('span', { class: 'said' }, tag, `${p.m}: (cut off before answering)`) };
-          if (full.length <= 48) return { cls, el: h('span', { class: 'said' }, tag, `${p.m}: ${full}`) };
-          return { cls, el: h('details', { class: 'said' }, h('summary', {}, tag, `${p.m}: ${full.slice(0, 48)}… `, h('u', {}, 'view full answer')), h('pre', { class: 'full' }, full)) }; });
+      const td = new TextDecoder();
+      for (const x of rd.reveals) {
+        const lines = x.answers.map((a) => {
+          const m = short(a.model_id), cls = a.cls, full = a.content_b64 ? td.decode(b64Bytes(a.content_b64)) : (a.content || ''), tag = h('span', { class: 'tag ' + cls }, cls === 'cut' ? 'cut off' : cls);
+          if (cls === 'cut' && !full) return { cls, el: h('span', { class: 'said' }, tag, `${m}: (cut off before answering)`) };
+          if (full.length <= 48) return { cls, el: h('span', { class: 'said' }, tag, `${m}: ${full}`) };
+          return { cls, el: h('details', { class: 'said' }, h('summary', {}, tag, `${m}: ${full.slice(0, 48)}… `, h('u', {}, 'view full answer')), h('pre', { class: 'full' }, full)) };
+        });
         if (filt !== 'all' && !lines.some((l) => l.cls === filt)) continue;
         qa.append(h('div', { class: 'qa' }, h('div', { class: 'n' }, '#' + x.i),
-          h('div', { class: 'q' }, x.item.question, x.item.source ? h('a', { href: x.item.source.url, target: '_blank', rel: 'noopener' }, 'source') : ''),
-          h('div', { class: 'a' }, h('span', { class: 'exp' }, 'expected ' + x.item.answer), ...lines.map((l) => l.el))));
+          h('div', { class: 'q' }, x.question, x.source_url ? h('a', { href: x.source_url, target: '_blank', rel: 'noopener' }, 'source') : ''),
+          h('div', { class: 'a' }, h('span', { class: 'exp' }, 'expected ' + x.answer), ...lines.map((l) => l.el))));
       }
       clamp(qa, 6, 'questions');
     };
     RR.forEach((rd, i) => { const c = h('button', { class: 'chip' + (i === 0 ? ' on' : ''), 'aria-pressed': String(i === 0) }, `Round ${rd.id.slice(-1)} · ${rd.cap.toLocaleString('en')} tokens`); c.addEventListener('click', () => { ri = i; press(tabs, c); draw(); lead(); }); tabs.append(c); });
     [['all', 'All revealed'], ['correct', 'Correct'], ['wrong', 'Wrong'], ['format', 'Format'], ['cut', 'Cut off']].forEach(([k, label], i) => {
       const c = h('button', { class: 'chip' + (i === 0 ? ' on' : ''), 'aria-pressed': String(i === 0) }, label); c.addEventListener('click', () => { filt = k; press(fl, c); draw(); }); fl.append(c); });
-    const lead = () => { const c0 = RR[ri].certs[0].cert, n = c0.benchmark.n, d = DISCLOSURE[RR[ri].id] || { revealed: c0.audit.reveals.length, indirect: 0 };
+    const lead = () => { const rd = RR[ri], n = rd.n, d = DISCLOSURE[rd.id] || { revealed: rd.reveals_count, indirect: 0 };
       $('#exLead').textContent = `A NEAR block that didn't exist when the results were committed chose these ${d.revealed} of ${n}.` + (d.indirect ? ` ${d.indirect} more is disclosed indirectly (it shares a cited docs line with revealed items), so ${n - d.revealed - d.indirect} stay private.` : ` The other ${n - d.revealed} stay private.`) + ' Miss types are a reading aid computed from the revealed bytes, not a score.'; };
     draw(); lead();
   }
@@ -428,20 +518,18 @@
     clamp($('#refList'), 8, 'tests');
   }
 
-  /* ---------------- loading: hero first, then the heavy files with real progress ---------------- */
+  /* ---------------- loading: hero first, compact summary (~99 KB), verifier in Web Worker ---------------- */
   const loader = $('#loader'), bar = $('#topbar'), t0 = performance.now();
-  const total = Object.values(HERO.assets).reduce((a, b) => a + b, 0), got = {};
+  const total = Object.values(HERO.assets).reduce((a, b) => a + b, 0) || 1, got = {};
   const progress = (label) => {
     const done = Object.values(got).reduce((a, b) => a + b, 0), pct = Math.min(100, Math.round((100 * done) / total));
     bar.style.width = pct + '%'; bar.classList.toggle('done', pct >= 100); const lb = $('#loaderBar'); if (lb) lb.style.width = pct + '%';
     const msg = `${label} · ${pct}%`;
-    const ls = $('#loaderStatus'); if (ls) ls.textContent = msg;  // the loader is removed once the hero is up
+    const ls = $('#loaderStatus'); if (ls) ls.textContent = msg;
     const vs = $('#verifyLoading'); if (vs) vs.textContent = 'Loading the verifier · ' + msg;
   };
-  // Stream over http(s) to count real bytes (decompressed, so it matches the sizes from build_page.py);
-  // file:// can't be fetched, so fall back to a plain <script> and count the file when it lands.
   function load(src, label) {
-    const size = HERO.assets[src];
+    const size = HERO.assets[src] || 1;
     const viaTag = () => new Promise((res, rej) => { const el = document.createElement('script'); el.src = src; el.onload = () => { got[src] = size; progress(label); res(); }; el.onerror = rej; document.body.append(el); });
     if (!/^https?:$/.test(location.protocol) || !window.ReadableStream) return viaTag();
     return fetch(src).then(async (r) => {
@@ -453,18 +541,18 @@
       got[src] = size; progress(label);
     }).catch(viaTag);
   }
-  function heroReady() {  // keep the seal animation up long enough to read, never longer than needed
+  function heroReady() {
     setTimeout(() => { loader.classList.add('gone'); setTimeout(() => loader.remove(), 700); }, Math.max(0, 1400 - (performance.now() - t0)));
   }
   async function boot() {
-    progress('Loading certificates');
-    await Promise.all([load('vendor/noble.js', 'signature checker'), load('vendor/yaml.js', 'deployment trace reader'), load('verify.js', 'verifier'), load('data.js', 'certificates')]);
-    F = window.FUIN; V = window.FuinVerify;
+    progress('Loading results');
+    // Start the Web Worker in parallel with the small summary file (~99 KB); full certs load on demand.
+    ensureVerifier().catch(() => {});
+    await load('data.js', 'results');
+    F = window.FUIN;
     const vl = $('#verifyLoading'); if (vl) vl.remove();
     picker(); chart(); results(); explorer(); refusals();
     $('#buildInfo').append('Page data from commit ', h('a', { href: 'https://github.com/fexx301/fuin/tree/' + F.commit }, F.commit), ` · ${F.generated_utc}`);
-    // the TDX verifier (1.4 MB of WASM) is only needed partway through a run; verify.js waits on this promise
-    window.DcapReady = load('vendor/dcap.js', 'Intel TDX verifier');
   }
   const themeBtn = $('#themeBtn'), root = document.documentElement;
   const showTheme = () => { const lit = root.dataset.theme === 'light'; themeBtn.textContent = lit ? 'Dark' : 'Light'; themeBtn.setAttribute('aria-label', `Switch to ${lit ? 'dark' : 'light'} theme`); };
@@ -477,7 +565,6 @@
   showTheme();
   const menu = $('#menuBtn'); menu.addEventListener('click', () => { const open = document.body.classList.toggle('menu-open'); menu.setAttribute('aria-expanded', String(open)); });
   document.querySelectorAll('nav .links a').forEach((a) => a.addEventListener('click', () => { document.body.classList.remove('menu-open'); menu.setAttribute('aria-expanded', 'false'); }));
-  // nav: mark the link of the section crossing a line 40% down the screen; the hero and sections without a link clear it
   const spy = new IntersectionObserver((es) => es.forEach((e) => {
     if (!e.isIntersecting) return;
     const href = '#' + (e.target.dataset.nav || e.target.id);
