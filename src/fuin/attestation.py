@@ -5,15 +5,21 @@ Credential-free: needs network access to Intel PCS (quote collateral) and NVIDIA
 
 import asyncio
 import base64
+from datetime import UTC, datetime
 import hashlib
 import inspect
 import json
-import time
+import os
+from pathlib import Path
 import re
 import struct
+import threading
+import time
 
 import dcap_qvl
 import requests
+
+from fuin import _http
 
 NRAS_URL = "https://nras.attestation.nvidia.com/v3/attest/gpu"
 CATALOG_URL = "https://cloud-api.near.ai/v1/model/list"
@@ -58,17 +64,119 @@ def parse_report_data(report_data: bytes) -> tuple[bytes, bytes]:
     return report_data[:32], report_data[32:]
 
 
+_COLLATERAL_TTL_S = 3600  # keep in-process / disk collateral fresh (also bounded by Intel's nextUpdate)
+_COLLATERAL_MEM: dict[tuple[str, str, str], tuple[float, object]] = {}
+_COLLATERAL_GUARD = threading.Lock()
+_COLLATERAL_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+
+
+def _key_lock(ckey: tuple[str, str, str]) -> threading.Lock:
+    with _COLLATERAL_GUARD:
+        lk = _COLLATERAL_LOCKS.get(ckey)
+        if lk is None:
+            lk = _COLLATERAL_LOCKS[ckey] = threading.Lock()
+        return lk
+
+
+def _collateral_fresh(pcs_dict: dict, fetched_at: float, now: float) -> bool:
+    if now - fetched_at >= _COLLATERAL_TTL_S:
+        return False
+    try:
+        nxt = json.loads(pcs_dict["tcb_info"]).get("nextUpdate")
+        if nxt:
+            exp = datetime.fromisoformat(nxt.replace("Z", "+00:00")).timestamp()
+            if now >= exp - 60:
+                return False
+    except (KeyError, ValueError, TypeError):
+        pass
+    return True
+
+
+def _collateral_disk_path(ckey: tuple[str, str, str]) -> Path | None:
+    d = os.environ.get("FUIN_CACHE_DIR")
+    if not d:
+        return None
+    safe = "-".join(re.sub(r"[^A-Za-z0-9._-]", "_", part) for part in ckey)
+    return Path(d) / "tdx" / f"{safe}.json"
+
+
 async def _collateral(quote: bytes):
     r = dcap_qvl.get_collateral(dcap_qvl.INTEL_PCS_URL, quote)
     return await r if inspect.isawaitable(r) else r
 
 
+_ORIG_COLLATERAL = _collateral
+
+
 def _pcs_reachable() -> bool:
     try:
-        requests.get(f"{dcap_qvl.INTEL_PCS_URL.rstrip('/')}/tdx/certification/v4/qe/identity", timeout=15)
+        _http.get(f"{dcap_qvl.INTEL_PCS_URL.rstrip('/')}/tdx/certification/v4/qe/identity", timeout=15)
         return True
     except requests.RequestException:
         return False
+
+
+def _materialize_collateral(pcs_dict: dict, cert_chain_pem: str):
+    """Combine Intel PCS collateral (shared per FMSPC) with this quote's own PCK certificate chain."""
+    return dcap_qvl.QuoteCollateralV3.from_json(json.dumps({**pcs_dict, "pck_certificate_chain": cert_chain_pem}))
+
+
+def _get_collateral_cached(raw: bytes, ckey: tuple[str, str, str], cert_chain_pem: str):
+    now = time.time()
+    use_cache = _collateral is _ORIG_COLLATERAL and bool(cert_chain_pem)
+    if use_cache:
+        with _COLLATERAL_GUARD:
+            hit = _COLLATERAL_MEM.get(ckey)
+        if hit is not None and _collateral_fresh(hit[1], hit[0], now):
+            return _materialize_collateral(hit[1], cert_chain_pem)
+    with _key_lock(ckey):
+        now = time.time()
+        if use_cache:
+            with _COLLATERAL_GUARD:
+                hit = _COLLATERAL_MEM.get(ckey)
+            if hit is not None and _collateral_fresh(hit[1], hit[0], now):
+                return _materialize_collateral(hit[1], cert_chain_pem)
+            dp = _collateral_disk_path(ckey)
+            if dp is not None and dp.exists():
+                try:
+                    mtime = dp.stat().st_mtime
+                    if now - mtime < _COLLATERAL_TTL_S:
+                        pcs_dict = json.loads(dp.read_text(encoding="utf-8"))
+                        if isinstance(pcs_dict, dict) and _collateral_fresh(pcs_dict, mtime, now):
+                            coll = _materialize_collateral(pcs_dict, cert_chain_pem)
+                            with _COLLATERAL_GUARD:
+                                _COLLATERAL_MEM[ckey] = (mtime, pcs_dict)
+                            return coll
+                except (OSError, ValueError, TypeError):
+                    pass
+        for attempt in (1, 2):  # one retry: a single dropped request to Intel would otherwise read as an outage (the pilot hit one)
+            try:
+                collateral = asyncio.run(_collateral(raw))
+                break
+            except ValueError as e:  # an outage only if the request failed or Intel doesn't answer; otherwise the quote is at fault
+                dropped = any(m in str(e) for m in ("error sending request", "timed out", "dns error"))
+                if dropped and attempt == 1:
+                    time.sleep(3)
+                    continue
+                if dropped or not _pcs_reachable():
+                    raise RuntimeError(f"Intel collateral unavailable: {str(e)[:160]}") from e
+                raise ValueError(f"quote rejected at the collateral step: {str(e)[:160]}") from e
+        if use_cache and hasattr(collateral, "to_json"):
+            try:
+                pcs_dict = json.loads(collateral.to_json())
+                pcs_dict.pop("pck_certificate_chain", None)  # quote-specific; never shared across quotes
+                fetched = time.time()
+                with _COLLATERAL_GUARD:
+                    _COLLATERAL_MEM[ckey] = (fetched, pcs_dict)
+                dp = _collateral_disk_path(ckey)
+                if dp is not None:
+                    dp.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dp.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+                    tmp.write_text(json.dumps(pcs_dict), encoding="utf-8")
+                    tmp.replace(dp)
+            except (OSError, ValueError, TypeError):
+                pass
+        return collateral
 
 
 def verify_quote(quote_hex: str):
@@ -78,19 +186,13 @@ def verify_quote(quote_hex: str):
     fetched for a well-formed quote: an outage, not evidence of tampering. (The combined dcap call raised ValueError
     for both, so an Intel outage was refused as an invalid quote.)"""
     raw = bytes.fromhex(quote_hex)
-    dcap_qvl.parse_quote(raw)
-    for attempt in (1, 2):  # one retry: a single dropped request to Intel would otherwise read as an outage (the pilot hit one)
-        try:
-            collateral = asyncio.run(_collateral(raw))
-            break
-        except ValueError as e:  # an outage only if the request failed or Intel doesn't answer; otherwise the quote is at fault
-            dropped = any(m in str(e) for m in ("error sending request", "timed out", "dns error"))
-            if dropped and attempt == 1:
-                time.sleep(3)
-                continue
-            if dropped or not _pcs_reachable():
-                raise RuntimeError(f"Intel collateral unavailable: {str(e)[:160]}") from e
-            raise ValueError(f"quote rejected at the collateral step: {str(e)[:160]}") from e
+    q = dcap_qvl.parse_quote(raw)
+    ckey = (str(q.quote_type()), q.fmspc(), q.ca())
+    try:
+        cert_chain_pem = q.cert_chain_pem_bytes().decode("utf-8")
+    except (ValueError, AttributeError):
+        cert_chain_pem = ""
+    collateral = _get_collateral_cached(raw, ckey, cert_chain_pem)
     res = dcap_qvl.verify(raw, collateral, int(time.time()))
     rep = json.loads(res.to_json())["report"]
     td = rep.get("TD10") or rep.get("TD15")
@@ -102,6 +204,7 @@ def verify_quote(quote_hex: str):
 NRAS_ISSUER = "https://nras.attestation.nvidia.com"
 NRAS_JWKS = "https://nras.attestation.nvidia.com/.well-known/jwks.json"
 _NRAS_KEYS: dict = {}  # NVIDIA's signing keys by kid, fetched once per process
+_NRAS_LOCK = threading.Lock()
 
 
 def _b64u(s: str) -> bytes:
@@ -111,14 +214,19 @@ def _b64u(s: str) -> bytes:
 def _nras_key(kid: str):
     """NVIDIA's ES384 (P-384) public key for this kid, from its published key set."""
     from cryptography.hazmat.primitives.asymmetric import ec
-    if kid not in _NRAS_KEYS:
-        r = requests.get(NRAS_JWKS, timeout=30)
-        r.raise_for_status()
-        for k in r.json().get("keys", []):
-            if k.get("kty") == "EC" and k.get("crv") == "P-384":
-                _NRAS_KEYS[k["kid"]] = ec.EllipticCurvePublicNumbers(
-                    int.from_bytes(_b64u(k["x"]), "big"), int.from_bytes(_b64u(k["y"]), "big"), ec.SECP384R1()).public_key()
-    return _NRAS_KEYS.get(kid)
+    with _NRAS_LOCK:
+        if kid in _NRAS_KEYS:
+            return _NRAS_KEYS[kid]
+    r = _http.get(NRAS_JWKS, timeout=30)
+    r.raise_for_status()
+    loaded = {}
+    for k in r.json().get("keys", []):
+        if k.get("kty") == "EC" and k.get("crv") == "P-384":
+            loaded[k["kid"]] = ec.EllipticCurvePublicNumbers(
+                int.from_bytes(_b64u(k["x"]), "big"), int.from_bytes(_b64u(k["y"]), "big"), ec.SECP384R1()).public_key()
+    with _NRAS_LOCK:
+        _NRAS_KEYS.update(loaded)
+        return _NRAS_KEYS.get(kid)
 
 
 def nras_token_ok(jwt: str, nonce: str, now: float | None = None) -> bool:
@@ -149,7 +257,7 @@ def nras_verdict(nvidia_payload, nonce: str | None = None) -> bool:
     """POST the GPU evidence unchanged to NVIDIA NRAS; True only on a verified overall pass for this nonce (the
     evidence's own nonce unless given)."""
     body = nvidia_payload if isinstance(nvidia_payload, str) else json.dumps(nvidia_payload)
-    r = requests.post(NRAS_URL, data=body, headers={"Content-Type": "application/json"}, timeout=60)
+    r = _http.post(NRAS_URL, data=body, headers={"Content-Type": "application/json"}, timeout=60)
     r.raise_for_status()
     return nras_token_ok(r.json()[0][1], nonce if nonce is not None else str(_json(nvidia_payload).get("nonce", "")))
 
@@ -227,7 +335,7 @@ def check_report(report: dict, nonce_hex: str, policy: dict, *, use_nras: bool =
 
 def is_tee_model(model_id: str, catalog: dict | None = None) -> bool:
     """Catalog says verifiable + attestationSupported; external models (OpenAI, Anthropic, ...) don't."""
-    catalog = catalog or requests.get(CATALOG_URL, timeout=30).json()
+    catalog = catalog or _http.get(CATALOG_URL, timeout=30).json()
     for m in catalog["models"]:
         if m.get("modelId") == model_id:
             md = m.get("metadata", {})

@@ -1,11 +1,12 @@
 """Verify every fixture in a manifest and compare with its expected verdict. Exit 1 on any mismatch.
 
 Usage: uv run python scripts/check_fixtures.py examples/tampered/manifest.json
-Each fixture runs in a fresh `fuin verify --json` process so env overrides (e.g. an unreachable RPC) stay isolated;
-four run at a time (FUIN_REVIEW_WORKERS), and the output keeps the manifest's order. A public service's rate limit is an
-outage, not a verdict: a fixture that comes back CAN'T CERTIFY evidence_unavailable when it expects something else is
-retried after a pause, at most twice, and the line says so. So is one expecting model_not_tee that gets policy_unsupported:
-for a model outside the policy, NEAR AI's model catalog only words the reason, and an unanswered catalog lookup reads as
+Fixtures without env overrides run in-process in a thread pool (sharing HTTP pools, Intel collateral and compose
+caches); fixtures with env overrides (e.g. an unreachable RPC) run in a fresh `fuin verify --json` subprocess so env
+changes stay isolated. Output keeps the manifest's order. A public service's rate limit is an outage, not a verdict:
+a fixture that comes back CAN'T CERTIFY evidence_unavailable when it expects something else is retried after a pause,
+at most twice, and the line says so. So is one expecting model_not_tee that gets policy_unsupported: for a model
+outside the policy, NEAR AI's model catalog only words the reason, and an unanswered catalog lookup reads as
 policy_unsupported (still CAN'T CERTIFY, never a different outcome).
 """
 import json
@@ -30,13 +31,23 @@ def retryable(got, f):
 
 
 def verdict(f, manifest):
-    env = {**os.environ, **f.get("env", {})}
-    env.pop("NEARAI_API_KEY", None)
-    p = subprocess.run(["fuin", "verify", "--json", str(manifest.parent / f["file"])], capture_output=True, text=True, env=env)
-    try:
-        res = json.loads(p.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return None, p.stderr.strip()[-200:]
+    path = manifest.parent / f["file"]
+    if f.get("env"):
+        env = {**os.environ, **f["env"]}
+        env.pop("NEARAI_API_KEY", None)
+        p = subprocess.run([sys.executable, "-m", "fuin.cli", "verify", "--json", str(path)], capture_output=True, text=True, env=env)
+        try:
+            res = json.loads(p.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None, p.stderr.strip()[-200:]
+    else:
+        from fuin import verify
+        try:
+            cert = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            res = {"outcome": "REFUSED", "code": "certificate_invalid", "detail": str(e)}
+        else:
+            res = verify.verify(cert)
     return (res["outcome"] if res["outcome"] == "VERIFIED" else f"{res['outcome']} {res.get('code')}"), ""
 
 
@@ -55,6 +66,7 @@ def check(f, manifest):
 
 
 if __name__ == "__main__":
+    os.environ.pop("NEARAI_API_KEY", None)
     manifest = Path(sys.argv[1])
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         results = list(pool.map(lambda f: check(f, manifest), json.loads(manifest.read_text())["fixtures"]))

@@ -56,6 +56,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("close"); p.add_argument("--id", required=True)
     p = sub.add_parser("reveal"); p.add_argument("--id", required=True); p.add_argument("--out", default="examples")
     p = sub.add_parser("verify"); p.add_argument("certs", nargs="+"); p.add_argument("--json", action="store_true")
+    p.add_argument("--workers", type=int, default=None, help="certificates to verify concurrently (default: up to 4 when verifying multiple files)")
     p = sub.add_parser("check", help="validate a suite and the prerequisites before sealing"); p.add_argument("suite")
     p.add_argument("--owner"); p.add_argument("--model", action="append", default=None)
     p.add_argument("--tee", action="store_true", help="state the disclosure for a zero-reveal (TEE-scored) round")
@@ -270,8 +271,9 @@ def _dispatch(a) -> int:
             for path in owner.reveal(a.id, a.out):  # certificates regenerated with the grounding; nothing else changes
                 print(path)
     elif a.cmd == "verify":
-        outcomes = set()
-        for path in a.certs:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _verify_one(path: str):
             raw = b""
             try:
                 raw = open(path, "rb").read()
@@ -280,6 +282,16 @@ def _dispatch(a) -> int:
                 res = {"outcome": "REFUSED", "code": "certificate_invalid", "detail": str(e), "checks": []}
             else:
                 res = verify.verify(cert)
+            return path, raw, res
+
+        workers = a.workers if a.workers is not None else min(4, len(a.certs))
+        if workers > 1 and len(a.certs) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_verify_one, a.certs))
+        else:
+            results = [_verify_one(path) for path in a.certs]
+        outcomes = set()
+        for path, raw, res in results:
             # the file's hash ties a recorded result to these exact bytes (scripts/build_page.py refuses a mismatch)
             print(json.dumps({"cert": path, "cert_sha256": hashlib.sha256(raw).hexdigest(), **res}, default=list)) if a.json else _print_verdict(path, res)
             outcomes.add(res["outcome"])

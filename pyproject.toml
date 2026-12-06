@@ -9,6 +9,7 @@ dependencies = [
     "rfc8785==0.1.4",
     "requests>=2.32",
     "eth-account>=0.13",
+    "coincurve>=20",
     "dcap-qvl==0.7.0",
     "pyyaml>=6.0.3",
     "cryptography>=50.0.2",

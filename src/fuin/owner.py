@@ -93,8 +93,11 @@ def _registry_tx(st: dict, key: str, method: str, args: dict, landed) -> dict:
     else:
         print(f"{key}: resuming with the transaction signed earlier ({p['tx']})")
     try:
-        near.final_status(p["tx"], st["owner"])
-        rc = near.tx_receipt(p["tx"], st["owner"], acct, method)
+        st_tx = near.final_status(p["tx"], st["owner"])
+        if isinstance(st_tx, dict) and st_tx.get("receipts_outcome") and near.tx_receipt is near._ORIG_TX_RECEIPT:
+            rc = near.tx_receipt(p["tx"], st["owner"], acct, method, tx_status=st_tx)
+        else:
+            rc = near.tx_receipt(p["tx"], st["owner"], acct, method)
     except near.RpcError as e:
         if "receipt" in str(e):  # it executed and the contract refused it: that verdict is final
             del pend[key]; save(st)
