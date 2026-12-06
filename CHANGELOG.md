@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0 (2026-12-06)
+
+No change to the protocol, the certificate format or any verdict: every published certificate gives the same result, and the 39 tamper fixtures are refused for the same reasons.
+
+- **Faster verification:** `fuin verify --workers N` verifies certificates in parallel in one process. It shares a pooled HTTP connection, Intel collateral cached by platform (every quote is still checked by `dcap_qvl`), compose files cached by commit and checked against their hashes, and coincurve for signature recovery. The independent network checks run in parallel; a refusal from any of them still wins over an outage or an error in another. Measured: 23 certificates in 410 s with 4 workers, against about 60 s per certificate before.
+- **Testnet RPC:** NEAR's `archival-rpc.testnet.near.org` is deprecated and only answers with a rate-limit error, so it is no longer a fallback. The verifiers retry FastNEAR's archival endpoint with backoff and honour `Retry-After`. If retries run out, the verdict is CAN'T CERTIFY `evidence_unavailable`, never a refusal. `FUIN_TESTNET_RPC` still overrides the endpoint.
+- **Owner workflow:**
+  - `fuin ask-setup` stores the owner's NEAR AI key for the locked asker, replacing `scripts/store_asker_secret.py`; the key is encrypted on the owner's machine.
+  - Run results go to an append-only journal instead of rewriting `state.json` for each item, and replaying the journal after a crash is safe.
+  - `private/` is written with owner-only permissions (0600 files, 0700 directories).
+  - Round locks work on Windows.
+  - Inference reuses HTTP connections.
+- **Page:** each certificate loads when you select it, so the page starts with about 100 KB instead of 1.7 MB. Verification runs in a Web Worker, and Intel collateral and compose files are cached across certificates.
+- **CI:** a fast workflow on every push and pull request (Python tests, leak guard, Rust tests, offline browser parity). The full re-verification runs as parallel jobs with cached Docker WASM builds (about 11 minutes, was 30–45), and those builds still match the pinned scorer and askers byte for byte.
+
 ## 1.3.1 (2026-12-06)
 
 - **Attestation policy v12:** accepts NEAR's Dec 2026 redeployment of all seven models onto the dstack OS 0.5.15 (same signers; new images have verified build provenance). Published certificates were never affected. Review: `evidence/2026-12-06-attestation-policy-v12/`.
