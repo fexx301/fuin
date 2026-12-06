@@ -157,6 +157,44 @@ def test_parallel_verify_preserves_refused_over_cant_certify(monkeypatch):
     assert (res["outcome"], res["code"]) == ("REFUSED", "record_mismatch")
 
 
+def test_parallel_verify_refused_beats_unexpected_exception(monkeypatch):
+    """If one parallel group raises an unexpected exception (e.g. KeyError) and another raises Refused, REFUSED wins."""
+    monkeypatch.setattr(A, "check_report", lambda *a, **k: (_ for _ in ()).throw(KeyError("boom")))
+    monkeypatch.setattr(A, "verify_quote", lambda q: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(near, "rpc", lambda *a, **k: (_ for _ in ()).throw(near.RpcError("offline")))
+    monkeypatch.setattr(near, "code_hash", lambda acct: near.REGISTRY["code_hash"])
+    monkeypatch.setattr(near, "view", lambda *a, **k: {
+        "root": CERT_R1["benchmark"]["root"], "n": CERT_R1["benchmark"]["n"], "policy_hash": CERT_R1["benchmark"]["policy_hash"],
+        "models": CERT_R1["benchmark"]["models"], "seal_height": CERT_R1["benchmark"]["seal_height"] + 999,
+        "close_height": CERT_R1["audit"]["close_height"], "runs": [],
+    })
+    monkeypatch.setattr(near, "tx_receipt", lambda *a, **k: {"block_height": 1, "block_hash": "h", "args": {}})
+    monkeypatch.setattr(near, "access_key_count", lambda acct: 0)
+    monkeypatch.setattr(near, "final_height", lambda: 10**9)
+    monkeypatch.setattr(near, "block", lambda h: {"height": h, "hash": "h", "prev_height": h - 1})
+
+    # Group 1 (attest) raises KeyError while Group 2 (registry) raises Refused -> REFUSED wins
+    res = verify.verify(copy.deepcopy(CERT_R1))
+    assert (res["outcome"], res["code"]) == ("REFUSED", "record_mismatch")
+
+    # Reverse: Group 1 raises Refused (after delay) while Group 2 raises KeyError -> REFUSED still wins
+    def slow_refused(*a, **k):
+        time.sleep(0.05)
+        return {"model": CERT_R1["run"]["model_id"], "signing_address": "0x0", "outcome": ("refused", "attestation_invalid")}
+
+    monkeypatch.setattr(A, "check_report", slow_refused)
+    monkeypatch.setattr(near, "view", lambda *a, **k: (_ for _ in ()).throw(KeyError("boom")))
+    res2 = verify.verify(copy.deepcopy(CERT_R1))
+    assert (res2["outcome"], res2["code"]) == ("REFUSED", "attestation_invalid")
+
+    # When NO group raises Refused, unexpected KeyError still produces CANT_CERTIFY verifier_error
+    monkeypatch.setattr(A, "check_report", lambda *a, **k: (_ for _ in ()).throw(KeyError("boom")))
+    monkeypatch.setattr(near, "view", lambda *a, **k: (_ for _ in ()).throw(near.RpcError("offline")))
+    res3 = verify.verify(copy.deepcopy(CERT_R1))
+    assert (res3["outcome"], res3["code"]) == ("CANT_CERTIFY", "verifier_error")
+    assert "KeyError" in (res3.get("detail") or "")
+
+
 def test_cli_verify_workers_preserves_order_and_exit_precedence(monkeypatch, tmp_path, capsys):
     p1, p2, p3 = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "c.json"
     for p, tag in ((p1, "ok"), (p2, "cant"), (p3, "bad")):

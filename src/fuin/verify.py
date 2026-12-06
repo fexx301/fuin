@@ -578,8 +578,12 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
                 fn(gc, gw, gd, extra)
             except Refused as e:
                 return gc, gw, gd, e, extra
+            except CantCertify as e:
+                gd.append((str(e), ""))
             except (near.RpcError, requests.RequestException, RuntimeError) as e:
                 gd.append(("evidence_unavailable", str(e)[:300]))
+            except Exception as e:  # noqa: BLE001 — defer unexpected errors so a REFUSED from any sibling group still wins
+                gd.append(("verifier_error", f"{type(e).__name__}: {str(e)[:200]}"))
             return gc, gw, gd, None, extra
 
         groups = [attest, registry_and_sample]
