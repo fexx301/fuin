@@ -7,14 +7,81 @@ and records it final; a second ask returns the recorded answer. No question, ans
 the owner gets each answer's hashes, score and signature, and the aggregate task attests the run's roots and total.
 """
 
+import base64
 import hashlib
 import json
+import math
+import os
+import sys
 from pathlib import Path
 
 import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from fuin import core, near, owner, tee
 from fuin import policy as P
+
+SECRET_PROFILE, SECRET_VAR = "nearai", "NEARAI_API_KEY"
+
+
+def ecies_v1(plain: bytes, pub_hex: str) -> bytes:
+    """Encrypt plaintext to an OutLayer keystore X25519 pubkey (keystore-worker/src/crypto.rs ECIES v1):
+    0x01 || ephemeral X25519 pub (32) || nonce (12) || ChaCha20-Poly1305 ciphertext+tag,
+    key = HKDF-SHA256(shared, info="outlayer-keystore-v1")."""
+    eph = X25519PrivateKey.generate()
+    shared = eph.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)))
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"outlayer-keystore-v1").derive(shared)
+    nonce = os.urandom(12)
+    eph_pub = eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return b"\x01" + eph_pub + nonce + ChaCha20Poly1305(key).encrypt(nonce, plain, None)
+
+
+def setup_secret(owner_id: str, project: str | None = None, *, dry_run: bool = False, api_key: str | None = None) -> int:
+    """Encrypt the owner's NEAR AI key locally to OutLayer's keystore pubkey and store it for an asker project,
+    readable only when `owner_id` calls that locked project (Whitelist [owner_id]). Prints nothing secret."""
+    if not project:
+        pinned = askers()
+        if not pinned:
+            print("policy/tee-v2.json pins no asker build", file=sys.stderr)
+            return 1
+        project = pinned[-1]["project"]
+    value = "x" * 64 if dry_run else (api_key if api_key is not None else os.environ.get(SECRET_VAR, ""))
+    if not value:
+        print(f"{SECRET_VAR} is not set: put it in .env and run with --env-file .env", file=sys.stderr)
+        return 2
+    tp = tee.tee_policy()
+    api, contract = tp["outlayer"]["api"], tp["outlayer"]["contract"]
+    # the coordinator builds the keystore seed "project:<project>:<owner>" from these fields; only the variable NAME is sent
+    r = requests.post(f"{api}/secrets/pubkey", json={"accessor": {"type": "Project", "project_id": project}, "owner": owner_id,
+                                                     "profile": SECRET_PROFILE, "secrets_json": json.dumps({SECRET_VAR: ""})}, timeout=60)
+    if r.status_code != 200:
+        print(f"keystore pubkey request failed: HTTP {r.status_code} {r.text[:300]}", file=sys.stderr)
+        return 1
+    pub = r.json()["pubkey"]
+    if len(bytes.fromhex(pub)) != 32:
+        print("unexpected keystore pubkey length", file=sys.stderr)
+        return 1
+    payload = json.dumps({SECRET_VAR: value}).encode()
+    blob = ecies_v1(payload, pub)
+    assert blob[0] == 1 and len(blob) == 1 + 32 + 12 + len(payload) + 16
+    args = {"accessor": {"Project": {"project_id": project}}, "profile": SECRET_PROFILE,
+            "encrypted_secrets_base64": base64.b64encode(blob).decode(), "access": {"Whitelist": {"accounts": [owner_id]}},
+            "vault_id": None}
+    cost = int(near.view(contract, "estimate_storage_cost", {**args, "owner": owner_id}))
+    deposit = f"{math.ceil(cost / 1e18) / 1e6:.6f} NEAR"  # rounded up to the micro-NEAR
+    print(f"keystore pubkey {pub[:12]}…; secret encrypted on this machine ({len(blob)} bytes); storage deposit {deposit}")
+    if dry_run:
+        print("dry run: nothing stored")
+        return 0
+    out = tee._near_file(owner_id, contract, "store_secrets", json.dumps(args).encode(), "100 Tgas", deposit)
+    ok = "Transaction ID" in out and "Failure" not in out and "panicked" not in out
+    print(("stored" if ok else "NOT stored") + f": profile '{SECRET_PROFILE}' for {project}, readable only in runs called by {owner_id}")
+    if not ok:
+        print(out[-400:].replace(value, "<redacted>"), file=sys.stderr)
+    return 0 if ok else 1
 
 
 def askers() -> list[dict]:
@@ -36,7 +103,7 @@ def secrets_ref(st: dict) -> dict:
 def keygen(owner_id: str, ak: dict) -> dict:
     """The asker's in-enclave key for this owner (sealed under the project's key: only the locked project's code opens it)."""
     # one per (owner, build, project): the secret is sealed under the project's key, so another project can't open it
-    path = Path("private") / f"ask-key-{owner_id}-{ak['wasm_sha256'][:12]}-{ak['project'].replace('/', '_')}.json"
+    path = owner.PRIVATE / f"ask-key-{owner_id}-{ak['wasm_sha256'][:12]}-{ak['project'].replace('/', '_')}.json"
     if path.exists():
         return json.loads(path.read_text())
     tx, input_data, out = tee.execute(owner_id, {"mode": "keygen"}, ak, project=ak["project"])
@@ -44,7 +111,7 @@ def keygen(owner_id: str, ak: dict) -> dict:
         raise RuntimeError(f"asker keygen failed: {out}")
     key = {"owner": owner_id, "wasm_sha256": ak["wasm_sha256"], "project": ak["project"], "pub": out["pub"], "sealed": out["sealed"],
            "transaction_hash": tx}
-    path.write_text(json.dumps(key, indent=1))
+    owner.write_private(path, json.dumps(key, indent=1))
     return key
 
 

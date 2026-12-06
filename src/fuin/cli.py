@@ -56,6 +56,7 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("close"); p.add_argument("--id", required=True)
     p = sub.add_parser("reveal"); p.add_argument("--id", required=True); p.add_argument("--out", default="examples")
     p = sub.add_parser("verify"); p.add_argument("certs", nargs="+"); p.add_argument("--json", action="store_true")
+    p.add_argument("--workers", type=int, default=None, help="certificates to verify concurrently (default: up to 4 when verifying multiple files)")
     p = sub.add_parser("check", help="validate a suite and the prerequisites before sealing"); p.add_argument("suite")
     p.add_argument("--owner"); p.add_argument("--model", action="append", default=None)
     p.add_argument("--tee", action="store_true", help="state the disclosure for a zero-reveal (TEE-scored) round")
@@ -91,6 +92,10 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ask-check", help="enclave-asked round: have the TEE rebuild every request with the true seal block hash")
     p.add_argument("--id", required=True); p.add_argument("--model", required=True); p.add_argument("--out", default="examples")
     p.add_argument("--host", required=True, choices=["fastfs", "gist"])
+    p = sub.add_parser("ask-setup", help="encrypt and store your NEAR AI API key as an OutLayer secret for the locked asker project")
+    p.add_argument("--owner", required=True, help="NEAR account that will run `fuin ask`")
+    p.add_argument("--project", default=None, help="OutLayer asker project (default: latest pinned asker in policy/tee-v2.json)")
+    p.add_argument("--dry-run", action="store_true", help="encrypt a dummy key and print storage deposit without storing anything")
     return ap
 
 
@@ -109,6 +114,9 @@ def main(argv=None) -> int:
         caps = {m: s["max_tokens"] for m, s in st["policy"]["models"].items()}
         print("\n".join(cost.estimate([r["item"]["question"] for r in st["items"]], caps, mode) + cost.measured(st)))
         return 0
+    if a.cmd == "ask-setup":
+        from fuin import asker
+        return asker.setup_secret(a.owner, a.project, dry_run=a.dry_run)
     held = owner.lock(a.id) if a.cmd in ("run", "commit", "close", "tee-score", "tee-ground", "reveal", "ask", "ask-check", "evaluate") else None  # noqa: F841 (held until exit)
     return evaluate(a) if a.cmd == "evaluate" else _dispatch(a)
 
@@ -270,8 +278,9 @@ def _dispatch(a) -> int:
             for path in owner.reveal(a.id, a.out):  # certificates regenerated with the grounding; nothing else changes
                 print(path)
     elif a.cmd == "verify":
-        outcomes = set()
-        for path in a.certs:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _verify_one(path: str):
             raw = b""
             try:
                 raw = open(path, "rb").read()
@@ -280,6 +289,16 @@ def _dispatch(a) -> int:
                 res = {"outcome": "REFUSED", "code": "certificate_invalid", "detail": str(e), "checks": []}
             else:
                 res = verify.verify(cert)
+            return path, raw, res
+
+        workers = a.workers if a.workers is not None else min(4, len(a.certs))
+        if workers > 1 and len(a.certs) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_verify_one, a.certs))
+        else:
+            results = [_verify_one(path) for path in a.certs]
+        outcomes = set()
+        for path, raw, res in results:
             # the file's hash ties a recorded result to these exact bytes (scripts/build_page.py refuses a mismatch)
             print(json.dumps({"cert": path, "cert_sha256": hashlib.sha256(raw).hexdigest(), **res}, default=list)) if a.json else _print_verdict(path, res)
             outcomes.add(res["outcome"])

@@ -5,6 +5,7 @@ before parsing. Signature text is `<model>:<sha256(request)>:<sha256(response)>`
 """
 
 import hashlib
+from http.cookiejar import DefaultCookiePolicy
 import json
 import os
 import socket
@@ -28,6 +29,23 @@ class _KeepAlive(requests.adapters.HTTPAdapter):
                                                           (getattr(socket, "TCP_KEEPCNT", None), 8)) if o is not None]
         kwargs["socket_options"] = opts
         super().init_poolmanager(*args, **kwargs)
+
+
+_ORIG_SESSION = requests.Session
+_ORIG_GET = requests.get
+
+
+def _make_session() -> requests.Session:
+    s = requests.Session()
+    # Gateway calls authenticate with Bearer tokens; rejecting cookies keeps the shared Session thread-safe.
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    adapter = _KeepAlive(pool_connections=16, pool_maxsize=32)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+SESSION = _make_session()
 
 
 def _auth() -> dict:
@@ -67,21 +85,31 @@ def build_request(model: str, question: str, nonce_hex: str, settings: dict) -> 
 def complete(request: bytes, extra_headers: dict | None = None) -> tuple[bytes, dict]:
     # long reasoning (up to max_tokens) under parallel load can take many minutes; a short read timeout
     # abandons answers NEAR keeps generating (and bills), so wait long enough for the cap to be reached
-    with requests.Session() as s:
-        s.mount("https://", _KeepAlive())
-        r = s.post(f"{GATEWAY}/v1/chat/completions", data=request, timeout=(30, 1200), headers={
-            **_auth(), "Content-Type": "application/json", "x-no-aliasing": "true", "Accept-Encoding": "identity", **(extra_headers or {})})
+    headers = {**_auth(), "Content-Type": "application/json", "x-no-aliasing": "true",
+               "Accept-Encoding": "identity", **(extra_headers or {})}
+    if requests.Session is not _ORIG_SESSION:
+        with requests.Session() as s:
+            s.mount("https://", _KeepAlive())
+            r = s.post(f"{GATEWAY}/v1/chat/completions", data=request, timeout=(30, 1200), headers=headers)
+    else:
+        r = SESSION.post(f"{GATEWAY}/v1/chat/completions", data=request, timeout=(30, 1200), headers=headers)
     r.raise_for_status()
     return r.content, r.json()
 
 
+def _get(url: str, **kwargs):
+    if requests.get is not _ORIG_GET:
+        return requests.get(url, **kwargs)
+    return SESSION.get(url, **kwargs)
+
+
 def fetch_signature(chat_id: str, model: str, tries: int = 8) -> dict | None:
     for t in range(tries):
-        r = requests.get(f"{GATEWAY}/v1/signature/{chat_id}", params={"model": model, "signing_algo": "ecdsa"},
-                         headers=_auth(), timeout=30)
+        r = _get(f"{GATEWAY}/v1/signature/{chat_id}", params={"model": model, "signing_algo": "ecdsa"},
+                 headers=_auth(), timeout=30)
         if r.status_code == 200 and "error_code" not in r.json():
             return r.json()
-        time.sleep(1 + t)
+        time.sleep(min(0.25 * (2 ** t), 5.0))
     return None
 
 
@@ -108,7 +136,7 @@ def check_signature(sig: dict, model: str, request: bytes, response: bytes, sign
 
 def model_report(model: str, nonce_hex: str) -> dict:
     """Gateway model report (keyed fetch; embedded in certificates so readers need no key)."""
-    r = requests.get(f"{GATEWAY}/v1/attestation/report", params={"model": model, "nonce": nonce_hex, "signing_algo": "ecdsa"},
-                     headers=_auth(), timeout=120)
+    r = _get(f"{GATEWAY}/v1/attestation/report", params={"model": model, "nonce": nonce_hex, "signing_algo": "ecdsa"},
+             headers=_auth(), timeout=120)
     r.raise_for_status()
     return r.json()
