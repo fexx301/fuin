@@ -163,8 +163,8 @@ def _ask_prerequisites(owner_account: str | None, models: list[str], max_tokens:
         stored = near.view(tee.tee_policy()["outlayer"]["contract"], "get_secrets",
                            {"accessor": {"Project": {"project_id": project}}, "profile": "nearai", "owner": owner_account}) is not None
         out.append((stored, f"a NEAR AI key is stored for the asker's project {project} (present; whether it still works shows at the first ask)"
-                    if stored else f"no NEAR AI key is stored for the asker's project {project}: from a clone of github.com/fexx301/fuin run "
-                    f"`uv run --env-file .env python scripts/store_asker_secret.py --project {project} --owner {owner_account}`"))
+                    if stored else f"no NEAR AI key is stored for the asker's project {project}: run "
+                    f"`uv run --env-file .env fuin ask-setup --owner {owner_account} --project {project}`"))
     for m in models:
         cap = ASK_FITS.get(m)
         if cap and (max_tokens or cap) <= cap:
