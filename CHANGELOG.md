@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Attestation policy v12:** accepts NEAR's Dec 2026 redeployment of all seven models onto the dstack OS 0.5.15 (same signers; new images have verified build provenance). Published certificates were never affected. Review: `evidence/2026-12-06-attestation-policy-v12/`.
+
 ## 1.3.0 (2026-11-12)
 
 - **Round 8:** a counted asked-once round on the second, locked asker: 40 new private questions, three models (DeepSeek-V4.1-Flash 18, GLM-5.3-flash 16, Qwen3.6-35B 7), end-to-end encrypted, answer keys 40/40 in their cited lines. The published results are now eight rounds, 23 certificates and 2,422 answers. Evidence: `evidence/2026-11-12-round-near-dev-40-r8/`.
