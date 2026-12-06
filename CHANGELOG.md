@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.1 (2026-12-06)
 
 - **Attestation policy v12:** accepts NEAR's Dec 2026 redeployment of all seven models onto the dstack OS 0.5.15 (same signers; new images have verified build provenance). Published certificates were never affected. Review: `evidence/2026-12-06-attestation-policy-v12/`.
 
