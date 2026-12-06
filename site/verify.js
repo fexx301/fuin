@@ -161,7 +161,7 @@
   // record, the account's keys, the chain head) are reused for a minute: a closed round's record can't change, and a
   // minute-old head only bounds the seed-block search. Keyed by the configured endpoint.
   const RPC_CACHE = new Map(), FINAL_TTL_MS = 60000;
-  let RPC_FALLBACK = [];  // other archival endpoints, tried alternately on retries (set per verify from cfg.rpcFallback)
+  let RPC_FALLBACK = [], RPC_ATTEMPTS = 8, RPC_RETRY_MS = 600;  // set per verify from cfg
   async function rpc(url, method, params) {
     const immutable = method === 'EXPERIMENTAL_tx_status' || ((method === 'block' || method === 'query') && params.block_id != null);
     const key = immutable || params.finality === 'final' ? url + ' ' + method + ' ' + JSON.stringify(params) : null;
@@ -169,8 +169,8 @@
     if (hit && (immutable || Date.now() - hit.at < FINAL_TTL_MS)) return hit.value;
     const urls = [url, ...RPC_FALLBACK.filter((u) => u !== url)];
     let last;
-    for (let a = 0; a < 8; a++) {
-      let wait = 600 * (a + 1);
+    for (let a = 0; a < RPC_ATTEMPTS; a++) {
+      let wait = RPC_RETRY_MS * (a + 1);
       try {
         const r = await fetch(urls[a % urls.length], { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'fuin', method, params }) });
         // rate limited: back off exponentially (or as told), since public endpoints throttle bursts of verifications
@@ -181,7 +181,7 @@
         if (d.error) { const s = JSON.stringify(d.error), e = new Error(s.slice(0, 300)); e.rpc = !(d.error.code === -429 || /DEPRECATED|TOO_MANY_REQUESTS/i.test(s)); throw e; }
         if (key) RPC_CACHE.set(key, { value: d.result, at: Date.now() });
         return d.result;
-      } catch (e) { if (e.rpc) throw e; last = e; await new Promise((s) => setTimeout(s, wait)); }
+      } catch (e) { if (e.rpc) throw e; last = e; if (a + 1 < RPC_ATTEMPTS && wait > 0) await new Promise((s) => setTimeout(s, wait)); }
     }
     throw new Unavailable(`${method}: ${last && last.message}`);
   }
@@ -490,6 +490,8 @@
    * onStep(id, state, detail) with state in running|pass|fail|skip|info, for the UI. */
   async function verify(cert, cfg, onStep = () => {}) {
     RPC_FALLBACK = cfg.rpcFallback || [];
+    RPC_ATTEMPTS = cfg.rpcAttempts ?? 8;
+    RPC_RETRY_MS = cfg.rpcRetryMs ?? 600;
     const S = cfg.supported, deferred = [];
     let attMode = 'none';  // live: TDX checked here · recorded: shown from fuin verify · none: not checked
     let teeMode = 'none', groundMode = 'none', zeroReveal = false;  // teeMode live: the TEE score's OutLayer record checked here

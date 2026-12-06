@@ -1,0 +1,69 @@
+name: CI
+# Fast offline checks on every push and pull request: Python unit tests, leak guard,
+# Rust contract / TEE scorer / asker tests, and browser-verifier offline parity.
+# Full live network re-verification stays on the scheduled reverify.yml workflow.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  python:
+    name: Python tests & leak guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run pytest -q
+      - run: uv run python scripts/leak_guard.py
+
+  rust-contract:
+    name: Rust contract tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: contract
+      - run: cargo test --locked
+        working-directory: contract
+
+  rust-tee-ask:
+    name: Rust TEE scorer & asker tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tee
+            ask
+      - run: cargo test --release --locked
+        working-directory: tee
+      - run: cargo test --release --locked
+        working-directory: ask
+
+  browser-parity:
+    name: Browser verifier offline parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/test_site_verifier.mjs --offline
