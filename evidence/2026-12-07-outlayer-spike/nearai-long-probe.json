@@ -1,0 +1,59 @@
+{
+  "date_utc": "2026-12-07",
+  "model": "Qwen/Qwen3.8-27B",
+  "endpoint": "https://cloud-api.near.ai/v1/chat/completions",
+  "attested_addresses": [
+    "0x835ab53d20294ef795906dff21ae4c045336aa26"
+  ],
+  "calls": [
+    {
+      "label": "call1_4min",
+      "model": "Qwen/Qwen3.8-27B",
+      "max_tokens": 5000,
+      "status": 200,
+      "elapsed_s": 253.34,
+      "chat_id": "4761652b89ad427f840f20210c787916",
+      "finish_reason": "length",
+      "prompt_tokens": 117,
+      "completion_tokens": 5000,
+      "tok_per_s": 19.74,
+      "cost_usd": 0.006755,
+      "req_sha256": "d3a1954a000309c14d39b32bd3ef09cd488839a2a5203d9f3bc363fda6b4097c",
+      "resp_sha256": "33be7dcf496327260d83cfe59df61e74ffcb4ca4e592133f325f947a4d9146e9",
+      "sig": {
+        "sig_http": 200,
+        "signature_kind": "provider_tee",
+        "signing_algo": "ecdsa",
+        "signing_address": "0x835ab53d20294ef795906dff21ae4c045336aa26",
+        "text_matches": true,
+        "recovered_addr": "0x835ab53d20294ef795906dff21ae4c045336aa26",
+        "matches_attested": true
+      }
+    },
+    {
+      "label": "call2_5min",
+      "model": "Qwen/Qwen3.8-27B",
+      "max_tokens": 6000,
+      "status": 200,
+      "elapsed_s": 320.07,
+      "chat_id": "356f615d07d14b54a235333ac6af3ee7",
+      "finish_reason": "length",
+      "prompt_tokens": 117,
+      "completion_tokens": 6000,
+      "tok_per_s": 18.75,
+      "cost_usd": 0.008105,
+      "req_sha256": "3b07d827c89cf03e37d07e6d6acaf5e7b6aff481a0bd430acf60f9c3378cfe26",
+      "resp_sha256": "0534064cd68756e23e61279b56f85fa0087f1312db8dcb362ebcb123e84ed904",
+      "sig": {
+        "sig_http": 200,
+        "signature_kind": "provider_tee",
+        "signing_algo": "ecdsa",
+        "signing_address": "0x835ab53d20294ef795906dff21ae4c045336aa26",
+        "text_matches": true,
+        "recovered_addr": "0x835ab53d20294ef795906dff21ae4c045336aa26",
+        "matches_attested": true
+      }
+    }
+  ],
+  "total_cost_usd": 0.01486
+}

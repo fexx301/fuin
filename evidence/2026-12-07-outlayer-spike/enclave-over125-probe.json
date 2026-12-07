@@ -1,0 +1,85 @@
+{
+  "date_utc": "2026-12-07",
+  "network": "testnet",
+  "owner": "fuin.testnet",
+  "asker_project": "ask2.fuin.testnet/asker",
+  "asker_wasm_sha256": "edb89964e4517282b7d181ebaefe370eb1748722734361a29ca5d06e21980cec",
+  "model": "Qwen/Qwen3.8-27B",
+  "attested_signer": "0x835ab53d20294ef795906dff21ae4c045336aa26",
+  "keygen": {
+    "tx": "Gt6EnSTu4SGZ9atieaHvBnJzUbgApkTQVRdGeyqCRPho",
+    "gas_tgas": 9.21,
+    "gas_near": 0.000854,
+    "outlayer_near": 0.001121,
+    "instructions": 928005,
+    "time_ms": 1207
+  },
+  "probe_under_yield_2900tok": {
+    "seal_block_hash": "BmcUxmHpRP7csE7BUi5BBL8E7oThhuZhJ5XHqzku7h1j",
+    "max_tokens": 2900,
+    "ask": {
+      "tx": "WhCitrc7UYJR4GyK3m4spECswzgGuYBadMqRayj95tR",
+      "chain_elapsed_s": 103.0,
+      "gas_tgas": 10.02,
+      "gas_near": 0.000935,
+      "outlayer_near": 0.010376,
+      "instructions": 26037686,
+      "time_ms": 93760,
+      "attempts": 1,
+      "unreadable": false,
+      "req_sha256": "fa68d14b561f62e43fe4821994315e8a405eac3d4c809039ee30b01ea6d3d952",
+      "resp_sha256": "d809a586a0c19c334e00d7166f887bdd94f17fa842ddbf7017d77f22291a8d0d",
+      "signature": "0x1b7751d7af46d25f6345a7b917ab1cb36eb54dd14b64307d61f03b3f6e8eb2a66c60560b0f05d2d4ada64381161bf50072fcaa7ad788fd7f68b6a0674bfb26471c",
+      "signing_address": "0x835ab53d20294ef795906dff21ae4c045336aa26"
+    },
+    "aggregate": {
+      "tx": "BvSSrSGficEajGLtNFLuaaAaLKCam8QoMyiqAYrkvfoB",
+      "gas_tgas": 10.06,
+      "gas_near": 0.000939,
+      "outlayer_near": 0.001143,
+      "instructions": 4102121,
+      "time_ms": 1434,
+      "retried": 0
+    }
+  },
+  "probe_over_yield_4600tok": {
+    "seal_block_hash": "CubGz8sPXLyKM7vjqiMLXE5cCa9WFWRQDzRxqPefDYSY",
+    "max_tokens": 4600,
+    "call1_yield_timeout": {
+      "tx": "6bX2DcYEq4saFCc94F4cnro1siYJax6MmjXRnEChSdMr",
+      "admitted_block": 281110409,
+      "yield_expired_block": 281110610,
+      "chain_elapsed_s": 117.11,
+      "gas_tgas": 9.49,
+      "gas_near": 0.000882,
+      "outlayer_near": 0.001,
+      "log": "Execution promise failed: Failed. Refunded 99000000000000000000000 yoctoNEAR"
+    },
+    "call2_cached_final_at_t190s": {
+      "tx": "7QwTH5cSJkDFrEKpaLWjyKo3br92LCzbcRiPD7h5x1ai",
+      "chain_elapsed_s": 12.84,
+      "gas_tgas": 10.02,
+      "gas_near": 0.000935,
+      "outlayer_near": 0.001138,
+      "instructions": 3900668,
+      "time_ms": 1384,
+      "attempts": 1,
+      "unreadable": false,
+      "req_sha256": "a8588694b3693232f6652efd177332dc9e70cdf0c132bb18eefdb1f692db7c89",
+      "resp_sha256": "924ec1bc49b5299d39a287b14d5e1d1b27b98fa9844e7c8d2ee731afa32dcbbe",
+      "signature": "0x2d5a494f2dce0de65ece80d6c4ab34c76ca2d946b16fa21339a0925b395071234000397424cea4968072272342bdd5c6af011a11db31f9ee490987ace59a94f51c",
+      "signing_address": "0x835ab53d20294ef795906dff21ae4c045336aa26",
+      "sig_matches_attested": true
+    },
+    "aggregate": {
+      "tx": "9AncwBAviNyEjHb1LvwFx46KKyhZE4iSrug5zdwded5g",
+      "chain_elapsed_s": 12.79,
+      "gas_tgas": 10.05,
+      "gas_near": 0.000938,
+      "outlayer_near": 0.001151,
+      "instructions": 4105358,
+      "time_ms": 1506,
+      "retried": 0
+    }
+  }
+}
