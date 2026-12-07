@@ -210,6 +210,28 @@ def test_live_mode_falls_back_to_archival_sidecar_on_outage(monkeypatch):
     assert verify.ARCHIVAL_NEAR_LIMIT in res["limits"]
 
 
+def test_live_mode_does_not_fall_back_when_nras_rejects_with_4xx(monkeypatch):
+    """NRAS answering 400 rejected the evidence (it is not down): live mode must not replace that with the archived token."""
+    cert = copy.deepcopy(CERT_R1)
+    cert["run"].get("evidence", {}).pop("tee_score", None)
+    rpc_mock = _mock_rpc_for(cert)
+
+    def post(url, *a, **k):
+        if "nras.attestation.nvidia.com" in url:
+            r = requests.Response()
+            r.status_code, r.url, r._content = 400, url, b'{"error":"evidence rejected"}'
+            return r
+        return rpc_mock(url, *a, **k)
+
+    monkeypatch.setattr(near.requests, "post", post)
+    monkeypatch.setattr(A.time, "sleep", lambda s: None)
+    live = verify.verify(cert, archival=ARCH_R1, archival_only=False)
+    assert (live["outcome"], live["code"]) == ("CANT_CERTIFY", "evidence_unavailable"), live
+    assert "nras" not in ((live.get("archival") or {}).get("services") or [])
+    arch = verify.verify(cert, archival=ARCH_R1, archival_only=True)
+    assert arch["outcome"] == "VERIFIED", arch
+
+
 def test_archival_only_without_sidecar_defers_as_evidence_unavailable(monkeypatch):
     """Missing archival evidence in --archival mode is CAN'T CERTIFY evidence_unavailable, never REFUSED."""
     cert = copy.deepcopy(CERT_R1)
