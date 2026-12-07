@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.5.0 (2026-12-08)
+
+Every published certificate gives the same verdict as before, and every tamper fixture is refused for the same reason. Design: `docs/design/phase3.md`.
+
+- **Certificate v2: archival evidence.**
+  - `fuin archive` captures the evidence a verifier fetches live: Intel's TDX collateral, NVIDIA's signed GPU verdict, the deployment compose files and the SLSA build-provenance bundles. It writes them to a `<cert>.archival.json` sidecar, or with `--embed` into a `version: 2` certificate.
+  - `fuin verify --archival` checks a certificate from that evidence alone, and prints **VERIFIED (archival, evidence as of T)**. That means the evidence was valid at time T; revocations after T aren't reflected.
+  - Normal mode stays live. It falls back to archival evidence only when a service is unreachable, never when it answers with a rejection.
+  - NVIDIA's signing keys come only from the reviewed `policy/nras-jwks.json`, never from a certificate. A token signed by a key that isn't pinned yet is CAN'T CERTIFY `nras_key_unapproved`; NVIDIA rotates keys daily, and `fuin archive` warns and prints the key to review.
+  - Archival evidence doesn't cover NEAR chain history; see LIMITS.md.
+  - The 23 published certificates stay byte-identical, with sidecars beside them. Four new tamper fixtures cover a forged NVIDIA key set, edited collateral, an edited compose file and a swapped SLSA bundle.
+  - Works in the browser verifier too.
+- **Gist hosting without the `gh` CLI:** `--host gist` uses GitHub's REST API. The token comes from `FUIN_GIST_TOKEN` or `GITHUB_TOKEN`, falling back to `gh auth token`, and is never logged.
+- **OutLayer spike** (`evidence/2026-12-07-outlayer-spike/`):
+  - Execution past NEAR's ~125 s window works up to OutLayer's 180 s cap.
+  - NEAR AI signs 4–5 minute calls.
+  - OutLayer runs on mainnet with the same attestation model.
+  - Costs are estimated for mainnet rounds.
+
 ## 1.4.0 (2026-12-06)
 
 No change to the protocol, the certificate format or any verdict: every published certificate gives the same result, and the 39 tamper fixtures are refused for the same reasons.
