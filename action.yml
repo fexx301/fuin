@@ -18,7 +18,8 @@ runs:
         CERTS: ${{ inputs.certs }}
       run: |
         shopt -s nullglob globstar
-        files=($CERTS)
+        files=()
+        for f in $CERTS; do [[ "$f" == *.archival.json ]] || files+=("$f"); done
         [ ${#files[@]} -gt 0 ] || { echo "no certificate matches: $CERTS"; exit 1; }
         verify() { env -u NEARAI_API_KEY uv run --quiet --project "$GITHUB_ACTION_PATH" --frozen fuin verify "${files[@]}"; }
         # exit 2 is CAN'T CERTIFY: usually a public service (Intel, NVIDIA, an RPC) that didn't answer, so try once more;

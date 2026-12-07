@@ -11,7 +11,8 @@ const OFFLINE = process.argv.includes('--offline');
 const ctx = globalThis;
 const F = ctx.FUIN, V = ctx.FuinVerify;
 const loadCert = (entry) => JSON.parse(fs.readFileSync('site/' + entry.cert_file, 'utf8'));
-const cfg = (rec) => ({ supported: F.supported, attested: F.attested_models, registry: F.registry, rpc: F.rpc, pccs: F.pccs, attestationPolicy: F.attestation_policy, tee: F.tee, recorded: rec });
+const loadArchival = (entry) => entry.archival_file ? JSON.parse(fs.readFileSync('site/' + entry.archival_file, 'utf8')) : null;
+const cfg = (rec) => ({ supported: F.supported, attested: F.attested_models, registry: F.registry, rpc: F.rpc, pccs: F.pccs, attestationPolicy: F.attestation_policy, tee: F.tee, nrasJwks: F.nras_jwks, sigstoreCas: F.sigstore_cas, recorded: rec });
 const clone = (x) => JSON.parse(JSON.stringify(x));
 
 // 1. Page data pins + lazy-cert summary parity
@@ -30,19 +31,28 @@ const rpcCfgOk = F.rpc === 'https://archival-rpc.testnet.fastnear.com' && !('rpc
 console.log(`${rpcCfgOk ? 'ok  ' : 'FAIL'} page data uses FastNEAR archival RPC with no deprecated near.org fallback (${F.rpc})`);
 fails += !rpcCfgOk;
 
+const nrasPol = JSON.parse(fs.readFileSync('policy/nras-jwks.json', 'utf8'));
+const nrasKidsNow = nrasPol.keys.map((k) => k.kid).sort();
+const nrasOk = F.nras_jwks && JSON.stringify(nrasKidsNow) === JSON.stringify(F.nras_jwks.keys.map((k) => k.kid).sort())
+  && Array.isArray(F.sigstore_cas) && F.sigstore_cas.length >= 2;
+console.log(`${nrasOk ? 'ok  ' : 'FAIL'} page data carries pinned policy/nras-jwks.json (${nrasKidsNow.length} keys) and sigstore Fulcio CAs (${(F.sigstore_cas || []).length})`);
+fails += !nrasOk;
+
 let metaOk = 0, metaTotal = 0;
 for (const r of F.rounds) for (const e of r.certs) {
   metaTotal++;
   const c = loadCert(e);
+  const a = loadArchival(e);
   const ok = !('cert' in e) && c.run.model_id === e.model_id && c.run.total_score === e.total_score
     && c.benchmark.n === e.n && c.run.run_index === e.run_index
     && Boolean((c.run.evidence || {}).tee_score) === e.has_tee_score
     && Boolean((c.run.evidence || {}).tee_ground) === e.has_tee_ground
     && Boolean((c.run.evidence || {}).tee_asked) === e.has_tee_asked
-    && (c.audit.reveals || []).length === e.reveals_count;
+    && (c.audit.reveals || []).length === e.reveals_count
+    && Boolean(a && a.v === 'fuin-archival-v1');
   metaOk += ok ? 1 : 0;
 }
-console.log(`${metaOk === metaTotal ? 'ok  ' : 'FAIL'} lazy cert files match site/data.js summary: ${metaOk}/${metaTotal}`);
+console.log(`${metaOk === metaTotal ? 'ok  ' : 'FAIL'} lazy cert + archival sidecar files match site/data.js summary: ${metaOk}/${metaTotal}`);
 fails += metaOk !== metaTotal;
 
 // 2. LoRA-served models parity
@@ -268,6 +278,82 @@ const base = loadCert(baseEntry);
   ctx.Dcap = origDcap; globalThis.fetch = origFetch; V.resetCaches();
 }
 
+// 5. Archival verification parity (offline): full verify from sidecar with zero PCCS/GitHub/NRAS network + 4 archival tamper fixtures
+{
+  const origFetch = globalThis.fetch;
+  V.resetCaches();
+  const baseArch = loadArchival(baseEntry);
+  const cArch = clone(base);
+  delete cArch.run.evidence.tee_score;
+  const mockRpcOnly = async (url, opts) => {
+    if (String(url) !== F.rpc) throw new Error('unexpected non-RPC fetch in archivalOnly mode: ' + url);
+    const body = JSON.parse(opts.body);
+    const { registry: reg, benchmark: b, run: r, audit: a } = cArch;
+    const res = (() => {
+      if (body.method === 'query') {
+        if (body.params.request_type === 'view_account') return { code_hash: reg.code_hash };
+        if (body.params.request_type === 'view_access_key_list') return { keys: [] };
+        if (body.params.request_type === 'call_function' && body.params.method_name === 'get_benchmark') {
+          const runs = a.round_runs.map((rr) => ({
+            model_id: rr.model_id, run_index: rr.run_index, run_root: rr.run_root, total_score: rr.total_score,
+            commit_height: rr.model_id === r.model_id && rr.run_index === r.run_index ? r.commit_height : b.seal_height + 1,
+          }));
+          const rec = { owner: reg.owner, benchmark_id: b.id, root: b.root, n: b.n, policy_hash: b.policy_hash, models: b.models, seal_height: b.seal_height, close_height: a.close_height, runs };
+          return { result: Array.from(new TextEncoder().encode(JSON.stringify(rec))) };
+        }
+      }
+      if (body.method === 'EXPERIMENTAL_tx_status') {
+        const txMap = {
+          [b.seal_tx]: ['seal', b.seal_block_hash, { benchmark_id: b.id, root: b.root, n: b.n, policy_hash: b.policy_hash, models: b.models }],
+          [r.commit_tx]: ['commit_run', 'CommitBlockHash111111111111111111111111111111', { benchmark_id: b.id, model_id: r.model_id, run_root: r.run_root, total_score: r.total_score }],
+          [a.close_tx]: ['close_round', a.close_block_hash, { benchmark_id: b.id }],
+        };
+        const [mname, bhash, args] = txMap[body.params.tx_hash];
+        const rid = 'rcpt-' + mname;
+        return {
+          transaction: { actions: [{ FunctionCall: { method_name: mname, args: btoa(JSON.stringify(args)) } }] },
+          transaction_outcome: { outcome: { receipt_ids: [rid] } },
+          receipts: [],
+          receipts_outcome: [{ id: rid, block_hash: bhash, outcome: { executor_id: reg.account, status: { SuccessValue: '' } } }],
+        };
+      }
+      if (body.method === 'block') {
+        const bid = body.params.block_id;
+        if (bid == null) return { header: { height: a.seed_height + 10, hash: 'FinalHash11111111111111111111111111111111111', prev_height: a.seed_height + 9 } };
+        if (bid === b.seal_block_hash || bid === b.seal_height) return { header: { height: b.seal_height, hash: b.seal_block_hash, prev_height: b.seal_height - 1 } };
+        if (bid === 'CommitBlockHash111111111111111111111111111111') return { header: { height: r.commit_height, hash: bid, prev_height: r.commit_height - 1 } };
+        if (bid === a.close_block_hash || bid === a.close_height) return { header: { height: a.close_height, hash: a.close_block_hash, prev_height: a.close_height - 1 } };
+        if (bid === a.seed_height || bid === a.seed_block_hash) return { header: { height: a.seed_height, hash: a.seed_block_hash, prev_height: a.close_height + 1 } };
+      }
+      throw new Error('unexpected rpc: ' + JSON.stringify(body));
+    })();
+    return { status: 200, headers: { get: () => null }, json: async () => ({ jsonrpc: '2.0', result: res }) };
+  };
+  globalThis.fetch = mockRpcOnly;
+  const rArch = await V.verify(cArch, { ...cfg(null), rpc: F.rpc, pccs: 'http://127.0.0.1:9', archival: baseArch, archivalOnly: true, rpcAttempts: 1, rpcRetryMs: 0 });
+  const archOk = rArch.outcome === 'VERIFIED' && rArch.gpu === 'archival' && rArch.archival && rArch.archival.as_of.endsWith('Z')
+    && ['compose', 'nras', 'tdx'].every((s) => rArch.archival.services.includes(s));
+  console.log(`${archOk ? 'ok  ' : 'FAIL'} browser archivalOnly verifies TDX+GPU+trace with zero PCCS/GitHub/NRAS fetch and recorded=null (${rArch.outcome} gpu=${rArch.gpu} as_of=${rArch.archival && rArch.archival.as_of})`);
+  fails += !archOk;
+
+  // All 4 archival tamper fixtures must be REFUSED in browser too (both default mode and archivalOnly mode, zero network)
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  for (const [fname, wantCode] of [
+    ['archival-forged-nvidia-keys.json', 'attestation_invalid'],
+    ['archival-edited-collateral.json', 'attestation_invalid'],
+    ['archival-edited-compose.json', 'attestation_invalid'],
+    ['archival-swapped-slsa.json', 'provenance_invalid'],
+  ]) {
+    const fc = JSON.parse(fs.readFileSync('examples/tampered/' + fname, 'utf8'));
+    const rDef = await V.verify(fc, { ...cfg(null), rpc: 'http://127.0.0.1:9', pccs: 'http://127.0.0.1:9', rpcAttempts: 1, rpcRetryMs: 0 });
+    const rAO = await V.verify(fc, { ...cfg(null), rpc: 'http://127.0.0.1:9', pccs: 'http://127.0.0.1:9', archivalOnly: true, rpcAttempts: 1, rpcRetryMs: 0 });
+    const ok = rDef.outcome === 'REFUSED' && rDef.code === wantCode && rAO.outcome === 'REFUSED' && rAO.code === wantCode;
+    console.log(`${ok ? 'ok  ' : 'FAIL'} browser tamper fixture ${fname}: default=${rDef.outcome} ${rDef.code}, archivalOnly=${rAO.outcome} ${rAO.code}`);
+    fails += !ok;
+  }
+  globalThis.fetch = origFetch; V.resetCaches();
+}
+
 const check = async (name, cert, want, net = true, over = {}) => {
   const c = { ...cfg('VERIFIED'), rpc: net ? F.rpc : 'http://127.0.0.1:9', pccs: net ? F.pccs : 'http://127.0.0.1:9', ...(net ? {} : { rpcAttempts: 1, rpcRetryMs: 0, collateralRetryMs: 0 }), ...over };
   const verdict = (res) => res.outcome + (res.code ? ' ' + res.code : '') + (res.outcome === 'VERIFIED' && cert.run.evidence && cert.run.evidence.tee_score && res.tee !== 'live' ? ' (TEE not checked)' : '') + (res.outcome === 'VERIFIED' && cert.run.evidence && cert.run.evidence.tee_ground && res.ground !== 'live' ? ' (answer keys not checked)' : '') + (res.outcome === 'VERIFIED' && cert.run.evidence && cert.run.evidence.tee_asked && res.tee !== 'live' ? ' (asked once not checked)' : '') + (res.outcome === 'VERIFIED' && res.trace !== 'live' ? ' (trace not checked)' : '');
@@ -294,6 +380,13 @@ if (OFFLINE) {
     await check(`collateral dropped once, then retried (${e0.file})`, loadCert(e0), 'VERIFIED', true, { collateralRetryMs: 100 });
     ctx.Dcap = real; }
   for (const r of F.rounds) for (const e of r.certs) await check(e.file, loadCert(e), 'VERIFIED');
+  // All 23 published certificates in archivalOnly mode from sidecars (zero PCCS/GitHub, recorded=null, GPU checked in-browser via pinned policy/nras-jwks.json)
+  for (const r of F.rounds) for (const e of r.certs) {
+    const res = await V.verify(loadCert(e), { ...cfg(null), rpc: F.rpc, pccs: 'http://127.0.0.1:9', archival: loadArchival(e), archivalOnly: true });
+    const ok = res.outcome === 'VERIFIED' && res.gpu === 'archival' && res.archival && res.archival.as_of.endsWith('Z');
+    fails += !ok;
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${e.file} (archival sidecar): ${res.outcome}${res.archival ? ' as_of=' + res.archival.as_of : ' ' + res.code}`);
+  }
 }
 
 await check('edited answer', mut((c) => { const x = c.audit.reveals[0]; const j = JSON.parse(atob(x.response_b64)); j.choices[0].message.content = '1000'; x.response_b64 = btoa(unescape(encodeURIComponent(JSON.stringify(j)))); }), 'REFUSED signature_text_mismatch', !OFFLINE);

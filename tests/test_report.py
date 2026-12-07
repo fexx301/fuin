@@ -8,7 +8,7 @@ from pathlib import Path
 from fuin import cli, report
 
 ROOT = Path(__file__).resolve().parents[1]
-CERTS = sorted(glob.glob(str(ROOT / "examples" / "cert-*.json")))
+CERTS = sorted(p for p in glob.glob(str(ROOT / "examples" / "cert-*.json")) if not p.endswith(".archival.json"))
 NOW = {"how": "checked", "at": "2026-11-11 12:00 UTC"}
 OK = {"outcome": "VERIFIED", "limits": ["a limit <b>printed</b> verbatim"], "warnings": []}
 

@@ -44,4 +44,10 @@ When the round's TEE scorer counts unreadable answers (scorer v4 onwards), that 
 
 - The key each answer is encrypted back to travels in an unsigned header, so an owner could have chosen answers encrypted to another key and commit them unreadable (each scores 0); the TEE scorer counts such answers, and the count is printed with the TEE score.
 
+When verification relies on archival evidence (a `version: 2` certificate's `archival` block, or a `<cert>.archival.json` sidecar via `--archival` or fallback during an outage), the verdict prints as `VERIFIED (archival, evidence as of T)` and also prints:
+
+- Archival verification (evidence as of the recorded capture time) checks that the bundled Intel TDX collateral, NVIDIA GPU verdict, deployment compose files and SLSA build provenance were valid at that time; revocations after that time (such as an Intel TCB recovery or a revoked GPU certificate) are not reflected.
+- NVIDIA NRAS verdict tokens expire shortly after issuance, so archival verification judges an archived NVIDIA token's validity at its recorded fetch time against the verifier's pinned policy/nras-jwks.json keys.
+- Archival evidence does not cover NEAR chain history or OutLayer worker-measurement approvals at execution blocks: certificate v2 does not survive a NEAR testnet reset or the loss of an archival testnet RPC.
+
 Also: verification needs the public services listed in [COSTS-AND-DEPENDENCIES.md](COSTS-AND-DEPENDENCIES.md) (it is account-free, not offline). Without end-to-end encryption, requests pass through NEAR's gateway in the clear, so their privacy in transit relies on NEAR operating it. Failed inference attempts are owner-reported and can't be verified. Testnet only.

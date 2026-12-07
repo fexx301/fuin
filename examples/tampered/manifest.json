@@ -214,6 +214,27 @@
    "file": "answer-hint.json",
    "expected": "REFUSED request_policy_mismatch",
    "mutation": "real round fixture-answer-hint-2: the owner appended the answer to the prompt; signed by the model and committed on chain"
+  },
+  {
+   "file": "archival-forged-nvidia-keys.json",
+   "expected": "REFUSED attestation_invalid",
+   "mutation": "archival NVIDIA verdict signed by an attacker-generated P-384 key with a forged key set embedded in the certificate"
+  },
+  {
+   "file": "archival-edited-collateral.json",
+   "expected": "REFUSED attestation_invalid",
+   "mutation": "one field in the archival Intel TDX collateral's TCB Info edited after Intel signed it"
+  },
+  {
+   "file": "archival-edited-compose.json",
+   "expected": "REFUSED attestation_invalid",
+   "mutation": "an archival compose file edited so its bytes no longer match the TDX-attested file_sha256"
+  },
+  {
+   "file": "archival-swapped-slsa.json",
+   "expected": "REFUSED provenance_invalid",
+   "mutation": "an image's archival SLSA Sigstore bundle replaced with another image's real bundle (subject digest mismatch)",
+   "base": "examples/cert-near-dev-155-r4-deepseek-v4.1-flash-1017.json"
   }
  ]
 }

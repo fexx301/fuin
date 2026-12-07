@@ -6,7 +6,7 @@ The verifier's three outcomes are VERIFIED, REFUSED (the evidence is wrong, with
 uv run python scripts/check_fixtures.py examples/tampered/manifest.json
 ```
 
-You see 39 `ok` lines. Each fixture makes one change, listed in `examples/tampered/manifest.json`, and gets exactly its expected verdict:
+You see 43 `ok` lines. Each fixture makes one change, listed in `examples/tampered/manifest.json`, and gets exactly its expected verdict:
 
 | Fixture | What changed | Verdict |
 |---|---|---|
@@ -48,3 +48,7 @@ You see 39 `ok` lines. Each fixture makes one change, listed in `examples/tamper
 | asked-total-edited | the aggregate's total raised and its output hash recomputed; it now contradicts the committed run | REFUSED `tee_asked_mismatch` |
 | asked-check-edited | the asked-check's run root replaced and its output hash recomputed; it no longer equals the committed run | REFUSED `tee_asked_mismatch` |
 | asked-hidden-retry | a retried ask hidden (retried 1 -> 0) with the output hash recomputed; the Intel-signed quote binds the original output | REFUSED `tee_attestation_invalid` |
+| archival-forged-nvidia-keys | archival NVIDIA verdict signed by an attacker-generated P-384 key with a forged key set embedded in the certificate | REFUSED `attestation_invalid` |
+| archival-edited-collateral | one field in the archival Intel TDX collateral's TCB Info edited after Intel signed it | REFUSED `attestation_invalid` |
+| archival-edited-compose | an archival compose file edited so its bytes no longer match the TDX-attested file_sha256 | REFUSED `attestation_invalid` |
+| archival-swapped-slsa | an image's archival SLSA Sigstore bundle replaced with another image's real bundle (subject digest mismatch) | REFUSED `provenance_invalid` |

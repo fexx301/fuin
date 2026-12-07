@@ -5,10 +5,13 @@ Writes OUT_DIR/<name>.json and OUT_DIR/manifest.json. Check with scripts/check_f
 """
 import base64
 import copy
+import gzip
 import json
 import sys
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
@@ -146,6 +149,8 @@ def _(c):
 
 def _sibling_run():  # another model's run in the base's round (examples/ holds every model of each round)
     for p in sorted(Path(sys.argv[1]).parent.glob("cert-*.json")):
+        if p.name.endswith(".archival.json"):
+            continue
         o = json.loads(p.read_text())
         if o["benchmark"]["id"] == base["benchmark"]["id"] and o["run"]["model_id"] != base["run"]["model_id"]:
             return o["run"]
@@ -302,6 +307,90 @@ if len(sys.argv) > 6:
         ev = c["run"]["evidence"]["tee_asked"]
         ev["output"]["retried"] = 0
         rehash(ev)
+
+
+def make_archival_fixtures(base_path: Path, slsa_path: Path, out_dir: Path) -> list[dict]:
+    """Build the 4 certificate v2 archival tamper fixtures (forged NVIDIA key set, edited collateral, edited compose, swapped SLSA)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+    arch_fixtures = []
+    base_cert = json.loads(base_path.read_text(encoding="utf-8"))
+    base_arch = json.loads(base_path.with_suffix(".archival.json").read_text(encoding="utf-8"))
+
+    def v2_fixture(name, expected, why, src_cert, src_arch, base_label):
+        def wrap(mutate):
+            c = copy.deepcopy(src_cert)
+            c["version"] = 2
+            c["archival"] = copy.deepcopy(src_arch)
+            mutate(c)
+            (out_dir / f"{name}.json").write_text(json.dumps(c, separators=(",", ":"), ensure_ascii=False) + "\n", encoding="utf-8")
+            arch_fixtures.append({"file": f"{name}.json", "expected": expected, "mutation": why, **({"base": base_label} if base_label else {})})
+            return mutate
+        return wrap
+
+    @v2_fixture("archival-forged-nvidia-keys", "REFUSED attestation_invalid",
+                "archival NVIDIA verdict signed by an attacker-generated P-384 key with a forged key set embedded in the certificate",
+                base_cert, base_arch, None)
+    def _(c):
+        priv = ec.generate_private_key(ec.SECP384R1())
+        pub = priv.public_key().public_numbers()
+        kid = "forged-attacker-key-1"
+        t = int(c["archival"]["nras"]["fetched_at"])
+        hdr = {"alg": "ES384", "kid": kid}
+        clm = {
+            "iss": "https://nras.attestation.nvidia.com",
+            "nbf": t - 60, "iat": t - 60, "exp": t + 3600,
+            "eat_nonce": c["run"]["preflight_nonce"],
+            "x-nvidia-overall-att-result": True,
+        }
+        msg = f"{b64u(json.dumps(hdr, separators=(',', ':')).encode())}.{b64u(json.dumps(clm, separators=(',', ':')).encode())}"
+        r_int, s_int = utils.decode_dss_signature(priv.sign(msg.encode(), ec.ECDSA(hashes.SHA384())))
+        sig = r_int.to_bytes(48, "big") + s_int.to_bytes(48, "big")
+        c["archival"]["nras"] = {
+            "fetched_at": t,
+            "token": f"{msg}.{b64u(sig)}",
+            "jwks": {"keys": [{"kty": "EC", "crv": "P-384", "kid": kid,
+                               "x": b64u(pub.x.to_bytes(48, "big")), "y": b64u(pub.y.to_bytes(48, "big"))}]},
+        }
+
+    @v2_fixture("archival-edited-collateral", "REFUSED attestation_invalid",
+                "one field in the archival Intel TDX collateral's TCB Info edited after Intel signed it",
+                base_cert, base_arch, None)
+    def _(c):
+        from fuin import attestation as A
+        model_key, _, _ = A.quote_key(c["run"]["model_report"]["model_attestations"][0]["intel_quote"])
+        coll = c["archival"]["tdx_collaterals"][model_key]["collateral"]
+        assert "UpToDate" in coll["tcb_info"]
+        coll["tcb_info"] = coll["tcb_info"].replace("UpToDate", "OutOfDate", 1)
+
+    @v2_fixture("archival-edited-compose", "REFUSED attestation_invalid",
+                "an archival compose file edited so its bytes no longer match the TDX-attested file_sha256",
+                base_cert, base_arch, None)
+    def _(c):
+        first_key = next(iter(c["archival"]["compose_files"]))
+        val = c["archival"]["compose_files"][first_key]
+        raw = gzip.decompress(base64.b64decode(val[3:])) if val.startswith("gz:") else base64.b64decode(val)
+        tampered = raw + b"\n# tampered\n"
+        c["archival"]["compose_files"][first_key] = "gz:" + base64.b64encode(gzip.compress(tampered, compresslevel=9, mtime=0)).decode("ascii")
+
+    if slsa_path.exists() and slsa_path.with_suffix(".archival.json").exists():
+        slsa_cert = json.loads(slsa_path.read_text(encoding="utf-8"))
+        slsa_arch = json.loads(slsa_path.with_suffix(".archival.json").read_text(encoding="utf-8"))
+
+        @v2_fixture("archival-swapped-slsa", "REFUSED provenance_invalid",
+                    "an image's archival SLSA Sigstore bundle replaced with another image's real bundle (subject digest mismatch)",
+                    slsa_cert, slsa_arch, str(slsa_path))
+        def _(c):
+            digests = sorted(c["archival"]["slsa_bundles"])
+            assert len(digests) >= 2, "need at least two SLSA bundles to swap"
+            c["archival"]["slsa_bundles"][digests[0]] = copy.deepcopy(c["archival"]["slsa_bundles"][digests[1]])
+
+    return arch_fixtures
+
+
+if Path(sys.argv[1]).with_suffix(".archival.json").exists():
+    slsa_src = Path(sys.argv[7]) if len(sys.argv) > 7 else Path("examples/cert-near-dev-155-r4-deepseek-v4.1-flash-1017.json")
+    fixtures.extend(make_archival_fixtures(Path(sys.argv[1]), slsa_src, out))
 
 
 made = {f["file"] for f in fixtures}

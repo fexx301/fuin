@@ -15,6 +15,7 @@ import yaml
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
+from fuin import archival as archival_mod
 from fuin import attestation, tee, core, e2ee, inference, near, owner, provenance
 from fuin import policy as P
 
@@ -79,6 +80,13 @@ E2EE_KEY_LIMIT = ("The key each answer is encrypted back to travels in an unsign
 E2EE_KEY_LIMIT_COUNTED = ("The key each answer is encrypted back to travels in an unsigned header, so an owner could have chosen "
                           "answers encrypted to another key and commit them unreadable (each scores 0); the TEE scorer counts "
                           "such answers, and the count is printed with the TEE score.")
+ARCHIVAL_LIMIT = ("Archival verification (evidence as of the recorded capture time) checks that the bundled Intel TDX collateral, "
+                  "NVIDIA GPU verdict, deployment compose files and SLSA build provenance were valid at that time; revocations "
+                  "after that time (such as an Intel TCB recovery or a revoked GPU certificate) are not reflected.")
+ARCHIVAL_NRAS_LIMIT = ("NVIDIA NRAS verdict tokens expire shortly after issuance, so archival verification judges an archived NVIDIA "
+                       "token's validity at its recorded fetch time against the verifier's pinned policy/nras-jwks.json keys.")
+ARCHIVAL_NEAR_LIMIT = ("Archival evidence does not cover NEAR chain history or OutLayer worker-measurement approvals at execution "
+                       "blocks: certificate v2 does not survive a NEAR testnet reset or the loss of an archival testnet RPC.")
 
 
 class Refused(Exception):
@@ -134,7 +142,13 @@ def _validate(c) -> None:
         except ValueError:
             need(False, where)
 
-    need(isinstance(c, dict) and set(c) == TOP and c.get("version") == 1, "top")
+    need(isinstance(c, dict) and c.get("version") in (1, 2), "top")
+    if c["version"] == 1:
+        need(set(c) == TOP, "top")
+    else:
+        need(TOP <= set(c) <= TOP | {"archival"}, "top")
+        if "archival" in c:
+            archival_mod.validate_archival(c["archival"], need, lambda: _req(False, "attestation_invalid"))
     reg, b, r, a = c["registry"], c["benchmark"], c["run"], c["audit"]
     need(all(isinstance(x, dict) for x in (reg, b, r, a)), "sections")
     for k in ("network", "account", "code_hash", "owner"):
@@ -210,7 +224,8 @@ def _validate(c) -> None:
                 h32(hv, f"{w}.{k}[{q}]")
 
 
-def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict | None = None) -> dict:
+def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict | None = None,
+           archival: dict | None = None, archival_only: bool = False, nras_jwks: dict | None = None) -> dict:
     """Returns {"outcome": "VERIFIED"|"REFUSED"|"CANT_CERTIFY", "code", "checks": [...], "warnings", "scope"}.
 
     Order: schema → model support (local policy) → every local check → network checks. Local tampering is REFUSED even
@@ -221,6 +236,8 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
     pol_att = attestation_policy or owner.attestation_policy()
     deferred: list[tuple[str, str]] = []  # (CAN'T CERTIFY code, detail), reported only if nothing is REFUSED
     trace = None
+    used_archival = archival_mod.UsageTracker()
+    arch_checked = False
 
     def ok(name, detail=""):
         checks.append((name, "pass", detail))
@@ -239,6 +256,13 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
     try:
         # A. schema
         _validate(cert)
+        inline_arch = cert.get("archival") if cert.get("version") == 2 else None
+        arch = inline_arch if inline_arch is not None else archival
+        if inline_arch is None and archival is not None:
+            def _need_arch(cond, where):
+                if not cond:
+                    raise Refused(f"certificate_invalid:{where}")
+            archival_mod.validate_archival(archival, _need_arch, lambda: _req(False, "attestation_invalid"))
         b, r, a = cert["benchmark"], cert["run"], cert["audit"]
         n, items = b["n"], r["items"]
 
@@ -356,12 +380,27 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             except tee.TeeUnapproved as e:
                 deferred.append((str(e), "the grounding build, or the near/docs commit it cites, is not one this verifier pins"))
 
+        # Inline v2 archival blocks and explicit --archival sidecars are always cryptographically verified locally
+        # before network checks, so tampered archival evidence is REFUSED even if live services are up or RPC is down.
+        if arch is not None and (inline_arch is not None or archival_only):
+            bad_code, _bad_detail = archival_mod.verify_archival_integrity(cert, arch, nras_jwks=nras_jwks)
+            if bad_code is not None:
+                raise Refused(bad_code)
+            arch_checked = True
+
         # D. network checks — independent groups run concurrently; results merge in canonical order so
         # REFUSED always beats CAN'T CERTIFY and check/warning ordering stays deterministic.
         used = {it["signature"]["signing_address"].lower() for it in items}
 
         def attest(gc, gw, gd, extra):
-            results = [attestation.check_report(c, r["preflight_nonce"], pol_att) for c in reports if str(c.get("signing_address", "")).lower() in used]
+            def _chk_rep(c):
+                if attestation.check_report is attestation._ORIG_CHECK_REPORT:
+                    return attestation.check_report(c, r["preflight_nonce"], pol_att,
+                                                    archival=arch, archival_only=archival_only,
+                                                    nras_jwks=nras_jwks, used=used_archival)
+                return attestation.check_report(c, r["preflight_nonce"], pol_att)
+
+            results = [_chk_rep(c) for c in reports if str(c.get("signing_address", "")).lower() in used]
             for x in results:
                 if x["outcome"][0] == "refused":
                     raise Refused(x["outcome"][1])
@@ -376,7 +415,11 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             # the accepted report itself, not the first with this signer: instances can share a key (review 4)
             rep = next(c for c in reports if c["signing_address"].lower() == acc[0]["signing_address"].lower() and c["model_name"] == r["model_id"])
             try:
-                tr = provenance.trace(rep, r["preflight_nonce"], acc[0]["td"])
+                if provenance.trace is provenance._ORIG_TRACE:
+                    tr = provenance.trace(rep, r["preflight_nonce"], acc[0]["td"],
+                                          archival=arch, archival_only=archival_only, used=used_archival)
+                else:
+                    tr = provenance.trace(rep, r["preflight_nonce"], acc[0]["td"])
             except provenance.TraceInvalid as e:
                 raise Refused("attestation_invalid") from e
             except (requests.RequestException, RuntimeError) as e:  # GitHub or Intel unreachable
@@ -404,9 +447,17 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
 
             def _check_img(img):
                 short = f"{img.split('@')[0].removeprefix('docker.io/')}@…{img[-8:]}"
+                img_digest = img.split("@", 1)[1] if "@" in img else ""
+                has_arch_bundle = bool(arch and img_digest in (arch.get("slsa_bundles") or {}))
                 try:
-                    return short, provenance.build_provenance(img), None
+                    if provenance.build_provenance is provenance._ORIG_BUILD_PROVENANCE:
+                        bp = provenance.build_provenance(img, archival=arch, archival_only=archival_only, used=used_archival)
+                    else:
+                        bp = provenance.build_provenance(img)
+                    return short, bp, None
                 except provenance.ProvenanceInvalid as e:
+                    if archival_only or has_arch_bundle:
+                        return short, None, ("refused", str(e))
                     return short, None, ("invalid", str(e))
                 except Exception as e:  # noqa: BLE001 — registry, TUF or network trouble: not checked, said so
                     return short, None, ("err", type(e).__name__)
@@ -419,6 +470,8 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             for short, bp, err in img_results:
                 if err is not None:
                     kind, msg = err
+                    if kind == "refused":
+                        raise Refused("provenance_invalid")
                     if kind == "invalid":
                         gw.append(f"image {short}: build provenance present but INVALID ({msg})")
                     else:
@@ -510,11 +563,16 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
+        def _tee_remote_call(ev_obj):
+            if tee.check_remote is tee._ORIG_CHECK_REMOTE:
+                return tee.check_remote(ev_obj, cert, archival=arch, archival_only=archival_only, used=used_archival)
+            return tee.check_remote(ev_obj, cert)
+
         def tee_remote(gc, gw, gd, extra):
             if tee_info is None:
                 return
             try:
-                detail = tee.check_remote(tee_ev, cert)
+                detail = _tee_remote_call(tee_ev)
             except tee.TeeRefused as e:
                 raise Refused(str(e)) from e
             except tee.TeeUnapproved as e:
@@ -532,7 +590,7 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
             if ground_info is None:
                 return
             try:
-                detail = tee.check_remote(ground_ev, cert)
+                detail = _tee_remote_call(ground_ev)
             except tee.TeeRefused as e:
                 raise Refused(str(e)) from e
             except tee.TeeUnapproved as e:
@@ -549,8 +607,8 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
                 return
             apool = ThreadPoolExecutor(max_workers=3)
             try:
-                f_asked = apool.submit(tee.check_remote, asked_ev, cert)
-                f_check = apool.submit(tee.check_remote, check_ev, cert)
+                f_asked = apool.submit(_tee_remote_call, asked_ev)
+                f_check = apool.submit(_tee_remote_call, check_ev)
                 f_lock = apool.submit(tee.check_asked_lock, cert)
                 detail = f_asked.result()
                 f_check.result()
@@ -639,13 +697,26 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
         if tee_scored:
             scope += (f"; every item re-scored inside an OutLayer TDX enclave from the sealed bytes: the total {r['total_score']}/{n} is "
                       "exact, not statistical, under the TEE trust assumptions")
+    arch_summary = used_archival.summary()
+    if arch_summary is not None and arch is not None and not arch_checked:
+        bad_code, _bad_detail = archival_mod.verify_archival_integrity(cert, arch, nras_jwks=nras_jwks)
+        if bad_code is not None:
+            return out("REFUSED", bad_code)
     v2 = P.is_seal_bound(b["policy"])
     asked_ok = any(c[0] == "asked once" for c in checks)
     limits = [x for x in LIMITS if not (tee_round and x in (LIMIT_SAMPLING, LIMIT_REVEALS)) and not (v2 and x == LIMIT_TIMING)
               and not (asked_ok and x == LIMIT_RESAMPLE)] + ([asked_limit(b["policy"])] if asked_ok else [])
     grounded = any(c[0] == "answer keys" for c in checks)
     limits += ([ZERO_REVEAL_GROUNDED_LIMIT if grounded else ZERO_REVEAL_LIMIT] if tee_round else []) + ([GROUND_LIMIT] if grounded else []) + ([SEAL_BOUND_LIMIT] if v2 else []) + ([E2EE_LIMIT, E2EE_KEY_LIMIT_COUNTED if "unreadable" in counted else E2EE_KEY_LIMIT] if P.is_e2ee(b["policy"]) else []) + ([tee.TEE_LIMIT] if tee_scored else [])
-    return {"outcome": "VERIFIED", "scope": scope, "checks": checks, "warnings": warnings, "limits": limits, "trace": trace}
+    if arch_summary is not None:
+        limits.append(ARCHIVAL_LIMIT)
+        if used_archival.used_service("nras"):
+            limits.append(ARCHIVAL_NRAS_LIMIT)
+        limits.append(ARCHIVAL_NEAR_LIMIT)
+    res = {"outcome": "VERIFIED", "scope": scope, "checks": checks, "warnings": warnings, "limits": limits, "trace": trace}
+    if arch_summary is not None:
+        res["archival"] = arch_summary
+    return res
 
 
 def _check_sig_text(sig: dict, text: str) -> str | None:

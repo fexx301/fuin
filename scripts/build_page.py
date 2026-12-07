@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, "src")
-from fuin import diagnose, near, owner, tee  # noqa: E402
+from fuin import archival, attestation, diagnose, near, owner, provenance, tee  # noqa: E402
 from fuin import policy as P  # noqa: E402
 
 
@@ -100,13 +100,14 @@ def _compact_recorded(rec: dict | None) -> dict | None:
     return {"line": line, "services": svcs}
 
 
-def _summary_entry(cert: dict, file_path: str, cert_file: str, rec: dict | None) -> dict:
+def _summary_entry(cert: dict, file_path: str, cert_file: str, rec: dict | None, archival_file: str | None = None) -> dict:
     b, r, a = cert["benchmark"], cert["run"], cert["audit"]
     ev = r.get("evidence") or {}
     bd = diagnose.breakdown(cert)
     return {
         "file": file_path,
         "cert_file": cert_file,
+        **({"archival_file": archival_file} if archival_file else {}),
         "model_id": r["model_id"],
         "total_score": r["total_score"],
         "n": b["n"],
@@ -165,17 +166,29 @@ def main() -> None:
         written_certs.add(name)
         return rel
 
+    def emit_archival(cert_path: Path) -> str | None:
+        sp = archival.find_sidecar(cert_path)
+        if sp is None:
+            return None
+        name = sp.name
+        (certs_dir / name).write_text(sp.read_text(encoding="utf-8"), encoding="utf-8")
+        written_certs.add(name)
+        return f"certs/{name}"
+
     rounds = []
     for rid in ("near-dev-40-r8", "near-dev-37-r7", "near-dev-96-r6", "near-dev-96-r5", "near-dev-155-r4", "near-dev-300-r3", "near-dev-60-r2", "near-dev-60-r1"):
         paired = []
         for p in sorted(glob.glob(f"examples/cert-{rid}-*.json")):
+            if p.endswith(".archival.json"):
+                continue
             c = json.loads(Path(p).read_text())
             paired.append((p, c))
         paired.sort(key=lambda pc: -pc[1]["run"]["total_score"])
         entries = []
         for p, c in paired:
             cert_file = emit_cert(Path(p).name, c)
-            entries.append(_summary_entry(c, p, cert_file, recorded(rid, p)))
+            arch_file = emit_archival(Path(p))
+            entries.append(_summary_entry(c, p, cert_file, recorded(rid, p), arch_file))
         c0 = paired[0][1]
         cap = c0["benchmark"]["policy"]["models"][c0["run"]["model_id"]]["max_tokens"]
         rounds.append({
@@ -216,6 +229,13 @@ def main() -> None:
                                "models": {m: {ch: {"os_image_hash": e["os_image_hash"], "os_measurements": e["os_measurements"]}
                                               for ch, e in v["compose_hashes"].items()}
                                           for m, v in owner.attestation_policy()["models"].items()}},
+        "nras_jwks": {"version": attestation.pinned_nras_jwks().get("version"),
+                      "issuer": attestation.pinned_nras_jwks().get("issuer"),
+                      "keys": [{k: j[k] for k in ("kty", "crv", "kid", "x", "y")}
+                               for j in attestation.pinned_nras_jwks().get("keys", [])]},
+        "sigstore_cas": [c["rawBytes"]
+                         for ca in json.loads(provenance.SIGSTORE_ROOT.read_text(encoding="utf-8")).get("certificateAuthorities", [])
+                         for c in ca.get("certChain", {}).get("certificates", [])],
         "pccs": "https://pccs.phala.network",
         "rounds": rounds,
         "hint": hint_entry,

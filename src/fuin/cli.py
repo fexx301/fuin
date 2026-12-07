@@ -14,7 +14,11 @@ SETTINGS = {"max_tokens": 4096, "temperature": 0}  # user, Nov 3: both models re
 
 def _print_verdict(path: str, res: dict) -> None:
     head = {"VERIFIED": "VERIFIED", "REFUSED": f"REFUSED {res.get('code')}", "CANT_CERTIFY": f"CAN'T CERTIFY {res.get('code')}"}
-    print(f"{path}: {head[res['outcome']]}")
+    if res["outcome"] == "VERIFIED" and res.get("archival"):
+        verdict = f"VERIFIED (archival, evidence as of {res['archival']['as_of']})"
+    else:
+        verdict = head[res["outcome"]]
+    print(f"{path}: {verdict}")
     for name, status, detail in res["checks"]:
         print(f"  [{status}] {name}: {detail}")
     if res.get("detail"):
@@ -57,6 +61,11 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("reveal"); p.add_argument("--id", required=True); p.add_argument("--out", default="examples")
     p = sub.add_parser("verify"); p.add_argument("certs", nargs="+"); p.add_argument("--json", action="store_true")
     p.add_argument("--workers", type=int, default=None, help="certificates to verify concurrently (default: up to 4 when verifying multiple files)")
+    p.add_argument("--archival", action="store_true",
+                   help="verify TDX collateral, NVIDIA GPU verdict, compose files and SLSA provenance from v2 archival blocks or <cert>.archival.json sidecars")
+    p = sub.add_parser("archive", help="capture live archival evidence (TDX collateral, NRAS token, compose files, SLSA bundles) into <cert>.archival.json sidecars (or a v2 cert with --embed)")
+    p.add_argument("certs", nargs="+")
+    p.add_argument("--embed", default=None, help="write a single self-contained version 2 certificate to this path instead of a sidecar")
     p = sub.add_parser("check", help="validate a suite and the prerequisites before sealing"); p.add_argument("suite")
     p.add_argument("--owner"); p.add_argument("--model", action="append", default=None)
     p.add_argument("--tee", action="store_true", help="state the disclosure for a zero-reveal (TEE-scored) round")
@@ -70,6 +79,7 @@ def _parser() -> argparse.ArgumentParser:
                        "what is comparable and what isn't; no private question is shown")
     p.add_argument("certs", nargs="+"); p.add_argument("--out", default="report", help="folder for report.html, report.json and certs/")
     p.add_argument("--recorded", help="a file of `fuin verify --json` lines to use instead of verifying now (matched by each certificate's sha256)")
+    p.add_argument("--archival", action="store_true", help="verify certificates using archival evidence (inline v2 or <cert>.archival.json sidecars)")
     p = sub.add_parser("policy-update", help="draft the next attestation policy from fresh reports when NEAR redeploys a model "
                        "(needs a key; writes policy/attestation-v<N+1>.json for review, approves nothing)")
     p.add_argument("--model", action="append", default=None, help="model to check (default: every model in the current policy)")
@@ -277,8 +287,30 @@ def _dispatch(a) -> int:
         if st.get("close") and all("commit" not in rn or rn.get("tee_score") or rn.get("tee_asked") or not P.is_tee_round(st["policy"]) for rn in st["runs"].values()):
             for path in owner.reveal(a.id, a.out):  # certificates regenerated with the grounding; nothing else changes
                 print(path)
+    elif a.cmd == "archive":
+        from pathlib import Path
+        from fuin import archival as archival_mod
+        cert_paths = archival_mod.filter_cli_certs(a.certs)
+        if a.embed and len(cert_paths) != 1:
+            raise SystemExit("--embed takes exactly one certificate")
+        for path in cert_paths:
+            p = Path(path)
+            cert = json.loads(p.read_text(encoding="utf-8"))
+            arch = archival_mod.collect(cert)
+            if a.embed:
+                out_cert = {**cert, "version": 2, "archival": arch}
+                Path(a.embed).write_text(json.dumps(out_cert, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+                print(a.embed)
+            else:
+                sp = archival_mod.sidecar_path(p)
+                sp.write_text(json.dumps(arch, separators=(",", ":"), ensure_ascii=False) + "\n", encoding="utf-8")
+                print(sp)
+        return 0
     elif a.cmd == "verify":
         from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from fuin import archival as archival_mod
+        cert_paths = archival_mod.filter_cli_certs(a.certs)
 
         def _verify_one(path: str):
             raw = b""
@@ -288,15 +320,27 @@ def _dispatch(a) -> int:
             except (OSError, ValueError) as e:
                 res = {"outcome": "REFUSED", "code": "certificate_invalid", "detail": str(e), "checks": []}
             else:
-                res = verify.verify(cert)
+                sidecar = None
+                sp = archival_mod.find_sidecar(Path(path))
+                if sp is not None and cert.get("version") == 1:
+                    try:
+                        sidecar = json.loads(sp.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as e:
+                        if a.archival:
+                            res = {"outcome": "REFUSED", "code": "certificate_invalid", "detail": f"sidecar {sp.name}: {e}", "checks": []}
+                            return path, raw, res
+                if sidecar is not None or a.archival:
+                    res = verify.verify(cert, archival=sidecar, archival_only=a.archival)
+                else:
+                    res = verify.verify(cert)
             return path, raw, res
 
-        workers = a.workers if a.workers is not None else min(4, len(a.certs))
-        if workers > 1 and len(a.certs) > 1:
+        workers = a.workers if a.workers is not None else min(4, len(cert_paths))
+        if workers > 1 and len(cert_paths) > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                results = list(pool.map(_verify_one, a.certs))
+                results = list(pool.map(_verify_one, cert_paths))
         else:
-            results = [_verify_one(path) for path in a.certs]
+            results = [_verify_one(path) for path in cert_paths]
         outcomes = set()
         for path, raw, res in results:
             # the file's hash ties a recorded result to these exact bytes (scripts/build_page.py refuses a mismatch)
@@ -306,20 +350,34 @@ def _dispatch(a) -> int:
     elif a.cmd == "report":
         import os
         from datetime import UTC, datetime
-        from fuin import report
+        from pathlib import Path
+        from fuin import archival as archival_mod, report
+        cert_paths = archival_mod.filter_cli_certs(a.certs)
         stamp = lambda t: datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d %H:%M UTC")
         rec = {}
         if a.recorded:
             lines = (json.loads(x) for x in open(a.recorded, encoding="utf-8") if x.strip())
             rec = {d["cert_sha256"]: d for d in lines if "cert_sha256" in d}  # older records name no bytes: they never match
 
-        def verdict(raw: bytes, cert: dict):
-            d = rec.get(hashlib.sha256(raw).hexdigest())
-            if d:  # a result recorded for these exact bytes
-                return d, {"how": "recorded result, file dated", "at": stamp(os.path.getmtime(a.recorded))}
-            return verify.verify(cert), {"how": "checked", "at": stamp(datetime.now(UTC).timestamp())}
+        sidecars = {}
+        for p in cert_paths:
+            sp = archival_mod.find_sidecar(Path(p))
+            if sp is not None:
+                try:
+                    sidecars[hashlib.sha256(Path(p).read_bytes()).hexdigest()] = json.loads(sp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
 
-        rep, files = report.write(a.certs, a.out, verdict)
+        def verdict(raw: bytes, cert: dict):
+            h = hashlib.sha256(raw).hexdigest()
+            d = rec.get(h)
+            if d and not a.archival:  # a result recorded for these exact bytes
+                return d, {"how": "recorded result, file dated", "at": stamp(os.path.getmtime(a.recorded))}
+            sc = sidecars.get(h) if cert.get("version") == 1 else None
+            res = verify.verify(cert, archival=sc, archival_only=a.archival) if (sc is not None or a.archival) else verify.verify(cert)
+            return res, {"how": "checked", "at": stamp(datetime.now(UTC).timestamp())}
+
+        rep, files = report.write(cert_paths, a.out, verdict)
         print(f"{rep['certificates']} certificates, {rep['verified']} verified, {len(rep['groups'])} comparable group(s)")
         for f in files:
             print(f)
