@@ -24,6 +24,7 @@ from fuin import attestation as A
 from fuin import provenance as P
 
 ARCHIVAL_VERSION = "fuin-archival-v1"
+UNPINNED = "nras_key_unapproved"  # CAN'T CERTIFY: a genuine NVIDIA key not yet reviewed into policy/nras-jwks.json
 MAX_COMPOSE_BYTES = 4 * 1024 * 1024  # cap decompressed compose YAML size against zip-bombs
 TDX_COLLATERAL_FIELDS = (
     "tcb_info_issuer_chain",
@@ -190,17 +191,23 @@ def _active_reports(cert: dict) -> list[dict]:
 def verify_archival_integrity(cert: dict, arch: dict, *, nras_jwks: dict | None = None) -> tuple[str | None, str | None]:
     """Verify every piece of archival evidence present in `arch` locally (zero network).
 
-    Returns (None, None) when every present archival item is valid, or (refusal_code, detail) on the first tamper.
+    Returns (None, None) when every present archival item is valid, (refusal_code, detail) on the first tamper, or
+    (UNPINNED, detail) when the only problem is an NVIDIA token signed by a key policy/nras-jwks.json doesn't pin yet
+    (a CAN'T CERTIFY, checked last so tampering elsewhere still refuses).
     """
     r = cert["run"]
     nonce = r["preflight_nonce"].lower()
+    unpinned = None
 
     # 1. NVIDIA NRAS archival token: verified ONLY against pinned policy/nras-jwks.json at its fetch time.
     if "nras" in arch:
         nr = arch["nras"]
         if not isinstance(nr, dict) or "jwks" in nr or "keys" in nr:
             return "attestation_invalid", "certificate must not supply NVIDIA signing keys"
-        if not A.nras_token_ok(nr["token"], nonce, now=float(nr["fetched_at"]), pinned_only=True, jwks_policy=nras_jwks):
+        kid = A.nras_unpinned_kid(nr["token"], nras_jwks)
+        if kid:
+            unpinned = f"archival NVIDIA token signed by key {kid}, which policy/nras-jwks.json does not pin yet"
+        elif not A.nras_token_ok(nr["token"], nonce, now=float(nr["fetched_at"]), pinned_only=True, jwks_policy=nras_jwks):
             return "attestation_invalid", "archival NVIDIA NRAS verdict token failed verification against pinned policy/nras-jwks.json"
 
     # 2. Intel TDX collaterals: verify every certificate quote whose (type, fmspc, ca) is bundled.
@@ -270,7 +277,7 @@ def verify_archival_integrity(cert: dict, arch: dict, *, nras_jwks: dict | None 
         except P.ProvenanceInvalid as e:
             return "provenance_invalid", f"archival SLSA bundle invalid for {digest}: {e}"
 
-    return None, None
+    return (UNPINNED, unpinned) if unpinned else (None, None)
 
 
 def collect(cert: dict, *, captured_jwks: dict[str, dict] | None = None) -> dict:

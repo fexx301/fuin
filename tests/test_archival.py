@@ -135,10 +135,19 @@ def test_forged_nvidia_token_variants_are_all_refused(monkeypatch):
     priv = ec.generate_private_key(ec.SECP384R1())
     pinned_kid = A.pinned_nras_jwks()["keys"][0]["kid"]
 
-    # 1. Unknown kid (no embedded jwks)
+    # 1. Unknown kid (no embedded jwks): offline it can't be told apart from a genuine key not pinned yet, so it is
+    #    unapproved (CAN'T CERTIFY), never VERIFIED; tampering anywhere else in the archive still refuses.
     c1 = {**copy.deepcopy(CERT_R1), "version": 2, "archival": copy.deepcopy(ARCH_R1)}
     c1["archival"]["nras"] = {"fetched_at": t, "token": _sign_es384(priv, "unpinned-forged-kid", base_claims)}
-    assert (verify.verify(c1, archival_only=True)["outcome"], verify.verify(c1, archival_only=True)["code"]) == ("REFUSED", "attestation_invalid")
+    res1 = verify.verify(c1, archival_only=True)
+    assert (res1["outcome"], res1["code"]) == ("CANT_CERTIFY", "nras_key_unapproved"), res1
+    c1t = copy.deepcopy(c1)
+    k1 = next(iter(c1t["archival"]["tdx_collaterals"]))
+    tcb = json.loads(c1t["archival"]["tdx_collaterals"][k1]["collateral"]["tcb_info"])
+    tcb["tcbEvaluationDataNumber"] = int(tcb.get("tcbEvaluationDataNumber", 0)) + 1
+    c1t["archival"]["tdx_collaterals"][k1]["collateral"]["tcb_info"] = json.dumps(tcb, separators=(",", ":"))
+    res1t = verify.verify(c1t, archival_only=True)
+    assert (res1t["outcome"], res1t["code"]) == ("REFUSED", "attestation_invalid"), res1t
 
     # 2. Real pinned kid from policy/nras-jwks.json, but signed with attacker's private key
     c2 = {**copy.deepcopy(CERT_R1), "version": 2, "archival": copy.deepcopy(ARCH_R1)}

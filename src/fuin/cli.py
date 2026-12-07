@@ -296,7 +296,15 @@ def _dispatch(a) -> int:
         for path in cert_paths:
             p = Path(path)
             cert = json.loads(p.read_text(encoding="utf-8"))
-            arch = archival_mod.collect(cert)
+            captured: dict[str, dict] = {}
+            arch = archival_mod.collect(cert, captured_jwks=captured)
+            from fuin import attestation as att
+            kid = att.nras_unpinned_kid((arch.get("nras") or {}).get("token", ""))
+            if kid:
+                print(f"warning: NVIDIA signed this archive with key {kid}, which policy/nras-jwks.json does not pin yet, so "
+                      f"`fuin verify --archival` gives CAN'T CERTIFY nras_key_unapproved until it is added. To add it: check the "
+                      f"key against {att.NRAS_JWKS}, append it to policy/nras-jwks.json in a reviewed commit, and release. Key entry:\n"
+                      + json.dumps(captured.get(kid, {"kid": kid}), indent=1), file=sys.stderr)
             if a.embed:
                 out_cert = {**cert, "version": 2, "archival": arch}
                 Path(a.embed).write_text(json.dumps(out_cert, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
