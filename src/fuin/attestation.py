@@ -363,6 +363,20 @@ def nras_token_ok(jwt: str, nonce: str, now: float | None = None, *, pinned_only
             and str(claims.get("eat_nonce", "")).lower() == nonce.lower() and claims.get("x-nvidia-overall-att-result") is True)
 
 
+def nras_unpinned_kid(jwt: str, jwks_policy: dict | None = None) -> str | None:
+    """The token's kid if it is a well-formed ES384 token whose kid policy/nras-jwks.json doesn't pin, else None.
+    NVIDIA rotates keys many times a day: a genuine archive signed with a key not yet pinned is unapproved, not forged."""
+    try:
+        header = json.loads(_b64u(jwt.split(".")[0]))
+    except (ValueError, IndexError, AttributeError):
+        return None
+    kid = header.get("kid") if isinstance(header, dict) and header.get("alg") == "ES384" else None
+    if not isinstance(kid, str) or not kid:
+        return None
+    pol = jwks_policy if jwks_policy is not None else pinned_nras_jwks()
+    return None if any(k.get("kid") == kid for k in pol.get("keys", [])) else kid
+
+
 def nras_fetch_token(nvidia_payload, nonce: str | None = None) -> tuple[str, int, dict | None]:
     """POST GPU evidence to NVIDIA NRAS, verify the EAT JWT live, and return (jwt, fetched_at, jwk_used)."""
     body = nvidia_payload if isinstance(nvidia_payload, str) else json.dumps(nvidia_payload)
@@ -460,6 +474,9 @@ def check_report(report: dict, nonce_hex: str, policy: dict, *, use_nras: bool =
                 return "unavailable", "archival NVIDIA NRAS verdict missing"
             if "jwks" in nr or "keys" in nr:
                 return "refused", "certificate must not supply NVIDIA signing keys"
+            kid = nras_unpinned_kid(nr["token"], nras_jwks)
+            if kid:
+                return "unpinned", f"archival NVIDIA token signed by key {kid}, which policy/nras-jwks.json does not pin yet"
             ok = nras_token_ok(nr["token"], nonce, now=float(nr["fetched_at"]), pinned_only=True, jwks_policy=nras_jwks)
             if not ok:
                 return "refused", "archival NVIDIA NRAS token failed verification"
@@ -473,6 +490,8 @@ def check_report(report: dict, nonce_hex: str, policy: dict, *, use_nras: bool =
                 return {**checks, "error": f"NRAS: {val}", "outcome": ("cant_certify", "evidence_unavailable")}
             if st_nras == "refused":
                 return {**checks, "nras_ok": False, "error": f"NRAS: {val}", "outcome": ("refused", "attestation_invalid")}
+            if st_nras == "unpinned":
+                return {**checks, "error": f"NRAS: {val}", "outcome": ("cant_certify", "nras_key_unapproved")}
             checks["nras_ok"] = True
         else:
             try:
@@ -489,6 +508,8 @@ def check_report(report: dict, nonce_hex: str, policy: dict, *, use_nras: bool =
                         checks["nras_ok"] = True
                     elif st_nras == "refused":
                         return {**checks, "nras_ok": False, "error": f"NRAS: {val}", "outcome": ("refused", "attestation_invalid")}
+                    elif st_nras == "unpinned":
+                        return {**checks, "error": f"NRAS: {e}; {val}", "outcome": ("cant_certify", "nras_key_unapproved")}
                     else:
                         return {**checks, "error": f"NRAS: {e}", "outcome": ("cant_certify", "evidence_unavailable")}
                 else:

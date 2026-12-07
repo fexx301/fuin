@@ -482,6 +482,17 @@
     }
   }
 
+  // A well-formed ES384 token whose kid policy/nras-jwks.json doesn't pin yet: unapproved (CAN'T CERTIFY), not forged.
+  // NVIDIA rotates keys many times a day, so a genuine new archive usually starts here.
+  const NRAS_UNPINNED = 'nras_key_unapproved';
+  function nrasUnpinnedKid(nr, nrasJwks) {
+    if (!nr || typeof nr !== 'object' || 'jwks' in nr || 'keys' in nr) return null;
+    let hdr;
+    try { hdr = JSON.parse(dec.decode(b64u(String(nr.token || '').split('.')[0]))); } catch { return null; }
+    if (!hdr || hdr.alg !== 'ES384' || typeof hdr.kid !== 'string' || !hdr.kid) return null;
+    const keys = (nrasJwks && Array.isArray(nrasJwks.keys)) ? nrasJwks.keys : [];
+    return keys.some((k) => k && k.kid === hdr.kid) ? null : hdr.kid;
+  }
   async function verifyNrasArchival(nr, nonce, nrasJwks) {
     if (!nr || typeof nr !== 'object' || 'jwks' in nr || 'keys' in nr) return false;
     const keys = (nrasJwks && Array.isArray(nrasJwks.keys)) ? nrasJwks.keys : [];
@@ -614,8 +625,11 @@
     const usedSigners = new Set(r.items.map((it) => String(it.signature.signing_address).toLowerCase()));
     const activeReps = r.model_report.model_attestations.filter((x) => usedSigners.has(String(x.signing_address).toLowerCase()) && x.model_name === r.model_id);
     const reps = activeReps.length ? activeReps : r.model_report.model_attestations.filter((x) => usedSigners.has(String(x.signing_address).toLowerCase()));
+    // returns NRAS_UNPINNED (after every other check, so tampering elsewhere still refuses) or null
+    let unpinned = null;
     if ('nras' in arch) {
-      if (!(await verifyNrasArchival(arch.nras, nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
+      if (nrasUnpinnedKid(arch.nras, cfg.nrasJwks)) unpinned = NRAS_UNPINNED;
+      else if (!(await verifyNrasArchival(arch.nras, nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
     }
     const tc = arch.tdx_collaterals || {};
     if (Object.keys(tc).length && root.Dcap) {
@@ -662,6 +676,7 @@
     for (const [digest, bundle] of Object.entries(sb)) {
       await verifySlsaBundleArchival(bundle, digest, cfg.sigstoreCas);
     }
+    return unpinned;
   }
 
   // ---- deployment trace: port of fuin/provenance.py trace(). NEAR's compose-manager attests its own action log with a
@@ -1125,7 +1140,9 @@
       // Inline v2 archival blocks and explicit archivalOnly sidecars are always verified locally before network calls,
       // so tampered archival evidence is REFUSED even if live services are up or RPC is down.
       if (activeArch && (cert.version === 2 && 'archival' in cert || cfg.archivalOnly)) {
-        await verifyArchivalIntegrity(cert, activeArch, runCfg);
+        if (await verifyArchivalIntegrity(cert, activeArch, runCfg)) {
+          deferred.push([NRAS_UNPINNED, 'archival NVIDIA token signed by a key policy/nras-jwks.json does not pin yet']);
+        }
         archChecked = true;
       }
 
@@ -1189,11 +1206,16 @@
                 await onStep('attestation', 'skip', 'unavailable: archival NVIDIA NRAS verdict missing');
                 return;
               }
+              if (nrasUnpinnedKid(activeArch.nras, cfg.nrasJwks)) {
+                gd.push([NRAS_UNPINNED, 'archival NVIDIA token signed by a key policy/nras-jwks.json does not pin yet']);
+                await onStep('attestation', 'skip', 'not checked: NVIDIA signing key not pinned yet');
+                return;
+              }
               if (!(await verifyNrasArchival(activeArch.nras, r.preflight_nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
               recordArch('nras', activeArch.nras.fetched_at);
               gpuMode = 'archival';
               gpu = 'GPU (NVIDIA NRAS): verified in your browser from archival token against pinned policy/nras-jwks.json';
-            } else if (!cfg.recorded && activeArch && activeArch.nras) {
+            } else if (!cfg.recorded && activeArch && activeArch.nras && !nrasUnpinnedKid(activeArch.nras, cfg.nrasJwks)) {
               if (!(await verifyNrasArchival(activeArch.nras, r.preflight_nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
               recordArch('nras', activeArch.nras.fetched_at);
               gpuMode = 'archival';
@@ -1380,8 +1402,10 @@
     }
     if (deferred.length) return { outcome: 'CANT_CERTIFY', code: deferred[0][0], detail: deferred[0][1] };
     if (usedArch.size > 0 && activeArch && !archChecked) {
-      try { await verifyArchivalIntegrity(cert, activeArch, runCfg); }
+      let unpinned;
+      try { unpinned = await verifyArchivalIntegrity(cert, activeArch, runCfg); }
       catch (e) { if (e instanceof Refused) return { outcome: 'REFUSED', code: e.code, where: e.where }; throw e; }
+      if (unpinned) return { outcome: 'CANT_CERTIFY', code: unpinned, detail: 'archival NVIDIA token signed by a key policy/nras-jwks.json does not pin yet' };
     }
     const n = cert.benchmark.n, au = auditSize(n);
     if (attMode === 'none') return { outcome: 'PARTIAL', code: 'attestation not checked', attestation: attMode };

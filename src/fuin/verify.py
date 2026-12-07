@@ -383,8 +383,10 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
         # Inline v2 archival blocks and explicit --archival sidecars are always cryptographically verified locally
         # before network checks, so tampered archival evidence is REFUSED even if live services are up or RPC is down.
         if arch is not None and (inline_arch is not None or archival_only):
-            bad_code, _bad_detail = archival_mod.verify_archival_integrity(cert, arch, nras_jwks=nras_jwks)
-            if bad_code is not None:
+            bad_code, bad_detail = archival_mod.verify_archival_integrity(cert, arch, nras_jwks=nras_jwks)
+            if bad_code == archival_mod.UNPINNED:
+                deferred.append((bad_code, bad_detail))  # unapproved, not tampered: REFUSED from any later check still wins
+            elif bad_code is not None:
                 raise Refused(bad_code)
             arch_checked = True
 
@@ -699,7 +701,9 @@ def verify(cert: dict, *, attestation_policy: dict | None = None, catalog: dict 
                       "exact, not statistical, under the TEE trust assumptions")
     arch_summary = used_archival.summary()
     if arch_summary is not None and arch is not None and not arch_checked:
-        bad_code, _bad_detail = archival_mod.verify_archival_integrity(cert, arch, nras_jwks=nras_jwks)
+        bad_code, bad_detail = archival_mod.verify_archival_integrity(cert, arch, nras_jwks=nras_jwks)
+        if bad_code == archival_mod.UNPINNED:
+            return out("CANT_CERTIFY", bad_code, bad_detail)
         if bad_code is not None:
             return out("REFUSED", bad_code)
     v2 = P.is_seal_bound(b["policy"])

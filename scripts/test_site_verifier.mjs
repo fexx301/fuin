@@ -351,6 +351,16 @@ const base = loadCert(baseEntry);
     console.log(`${ok ? 'ok  ' : 'FAIL'} browser tamper fixture ${fname}: default=${rDef.outcome} ${rDef.code}, archivalOnly=${rAO.outcome} ${rAO.code}`);
     fails += !ok;
   }
+  // An NVIDIA token signed by a key policy/nras-jwks.json doesn't pin yet (NVIDIA rotates keys daily) is unapproved, not forged
+  {
+    const [h, rest] = [baseArch.nras.token.split('.')[0], baseArch.nras.token.split('.').slice(1).join('.')];
+    const hdr = JSON.parse(Buffer.from(h, 'base64url').toString());
+    const unpinnedArch = { ...baseArch, nras: { ...baseArch.nras, token: Buffer.from(JSON.stringify({ ...hdr, kid: 'nv-eat-kid-not-pinned-yet' })).toString('base64url') + '.' + rest } };
+    const rU = await V.verify(cArch, { ...cfg(null), rpc: 'http://127.0.0.1:9', pccs: 'http://127.0.0.1:9', archival: unpinnedArch, archivalOnly: true, rpcAttempts: 1, rpcRetryMs: 0 });
+    const okU = rU.outcome === 'CANT_CERTIFY' && rU.code === 'nras_key_unapproved';
+    console.log(`${okU ? 'ok  ' : 'FAIL'} browser archival token signed by an unpinned NVIDIA key: ${rU.outcome} ${rU.code}`);
+    fails += !okU;
+  }
   globalThis.fetch = origFetch; V.resetCaches();
 }
 
