@@ -11,6 +11,7 @@ from requests.adapters import HTTPAdapter
 
 _ORIG_GET = requests.get
 _ORIG_POST = requests.post
+_ORIG_DELETE = requests.delete
 
 
 def _make_session() -> requests.Session:
@@ -36,3 +37,9 @@ def post(url: str, **kwargs):
     if requests.post is not _ORIG_POST:
         return requests.post(url, **kwargs)
     return SESSION.post(url, **kwargs)
+
+
+def delete(url: str, **kwargs):
+    if requests.delete is not _ORIG_DELETE:
+        return requests.delete(url, **kwargs)
+    return SESSION.delete(url, **kwargs)

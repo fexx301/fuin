@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -229,26 +230,85 @@ def fastfs_host(owner: str):
     return lambda blob: (fastfs_upload(owner, blob, "bin", "application/octet-stream"), "raw", None)
 
 
+GITHUB_API = "https://api.github.com"
+
+
+def _scrub(text: str, token: str) -> str:
+    return text.replace(token, "<redacted>") if token else text
+
+
+def _gist_token_with_source() -> tuple[str | None, str | None]:
+    """Resolve a GitHub token for --host gist: FUIN_GIST_TOKEN, then GITHUB_TOKEN, then `gh auth token`."""
+    for env_name in ("FUIN_GIST_TOKEN", "GITHUB_TOKEN"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val, env_name
+    try:
+        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None, None
+    tok = (r.stdout or "").strip()
+    return (tok, "gh") if r.returncode == 0 and tok else (None, None)
+
+
+def gist_token_source() -> str | None:
+    """Which credential source --host gist would use ('FUIN_GIST_TOKEN', 'GITHUB_TOKEN', 'gh', or None). Never returns the token."""
+    _, src = _gist_token_with_source()
+    return src
+
+
 def gist_host(blob: bytes):
-    """A secret gist under the gh-authenticated account, deleted as soon as the scorer has fetched it. The attestation binds
+    """A secret gist via GitHub's REST API, deleted as soon as the scorer has fetched it. The attestation binds
     only the ciphertext's hash, so deleting it doesn't affect verification."""
-    with tempfile.NamedTemporaryFile("w", suffix=".b64", delete=False) as f:
-        f.write(base64.b64encode(blob).decode())
-    url = subprocess.run(["gh", "gist", "create", f.name, "--desc", "fuin TEE round ciphertext (deleted after scoring)"],
-                         capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
-    gid = url.rstrip("/").rsplit("/", 1)[-1]
-    raw = json.loads(subprocess.run(["gh", "api", f"gists/{gid}"], capture_output=True, text=True, check=True).stdout)
-    raw_url = next(iter(raw["files"].values()))["raw_url"]
-    Path(f.name).unlink()
+    token, _ = _gist_token_with_source()
+    if not token:
+        raise RuntimeError("no GitHub token for --host gist: set FUIN_GIST_TOKEN or GITHUB_TOKEN (gist scope), "
+                           "run `gh auth login`, or use --host fastfs (public and permanent)")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload = {
+        "description": "fuin TEE round ciphertext (deleted after scoring)",
+        "public": False,
+        "files": {"round.b64": {"content": base64.b64encode(blob).decode("ascii")}},
+    }
+    try:
+        r = _http.post(f"{GITHUB_API}/gists", json=payload, headers=headers, timeout=60)
+    except requests.RequestException as e:
+        raise RuntimeError(f"GitHub POST /gists failed: {_scrub(str(e), token)[:200]}") from None
+    if r.status_code not in (200, 201):
+        msg = _scrub((r.text or "").strip(), token)[:200]
+        raise RuntimeError(f"GitHub POST /gists failed (HTTP {r.status_code}{': ' + msg if msg else ''})")
+    data = r.json()
+    gid = data["id"]
+    raw_url = next(iter(data["files"].values()))["raw_url"]
 
     def delete():  # the round promises the gist is deleted, so a failed delete must not pass silently
-        def gh_delete(*flags):  # stdin closed: a confirmation prompt must fail, never hang the round
-            return subprocess.run(["gh", "gist", "delete", gid, *flags], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        r = gh_delete("--yes")
-        if r.returncode and "unknown flag" in r.stderr:  # an older gh (2.45.0, Ubuntu 24.04) has no --yes and deletes without asking
-            r = gh_delete()
-        if r.returncode:
-            print(f"warning: secret gist {gid} was not deleted ({r.stderr.strip()[:200]}); delete it with: gh gist delete {gid}")
+        err = ""
+        for attempt in range(3):
+            try:
+                dr = _http.delete(f"{GITHUB_API}/gists/{gid}", headers=headers, timeout=30)
+            except requests.RequestException as e:
+                err = _scrub(str(e), token)[:200]
+                if attempt < 2:
+                    time.sleep(attempt + 1)
+                    continue
+                break
+            if dr.status_code in (200, 204):
+                return
+            err = f"HTTP {dr.status_code}"
+            body = _scrub((dr.text or "").strip(), token)[:160]
+            if body:
+                err = f"{err}: {body}"
+            if (dr.status_code == 429 or dr.status_code >= 500) and attempt < 2:
+                ra = (dr.headers.get("Retry-After") or "").strip() if getattr(dr, "headers", None) else ""
+                wait = min(int(ra), 10) if ra.isdigit() and int(ra) > 0 else (attempt + 1)
+                time.sleep(wait)
+                continue
+            break
+        print(f"warning: secret gist {gid} was not deleted ({err}); delete it with: gh gist delete {gid}")
     return raw_url, "base64", delete
 
 

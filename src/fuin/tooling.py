@@ -148,9 +148,14 @@ def prerequisites(owner_account: str | None, models: list[str], mode: str = "sam
     except near.RpcError as e:
         out.append((False, f"NEAR RPC check failed: {str(e)[:120]}"))
     if mode != "sampled" and host == "gist":
-        gh = shutil.which("gh") and subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0
-        out.append((bool(gh), "GitHub CLI signed in (the encrypted round goes to a secret gist, deleted after the TEE fetches it)" if gh
-                    else "GitHub CLI missing or not signed in: run `gh auth login`, or use --host fastfs (public and permanent)"))
+        from fuin import tee
+        src = tee.gist_token_source()
+        if src == "gh":
+            out.append((True, "GitHub CLI signed in (the encrypted round goes to a secret gist, deleted after the TEE fetches it)"))
+        elif src:
+            out.append((True, f"GitHub token set via {src} (the encrypted round goes to a secret gist, deleted after the TEE fetches it)"))
+        else:
+            out.append((False, "no GitHub token for --host gist: set FUIN_GIST_TOKEN or GITHUB_TOKEN (gist scope), run `gh auth login`, or use --host fastfs (public and permanent)"))
     return out
 
 
