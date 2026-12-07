@@ -478,6 +478,11 @@ def check_report(report: dict, nonce_hex: str, policy: dict, *, use_nras: bool =
             try:
                 checks["nras_ok"] = nras_verdict(report["nvidia_payload"], nonce)
             except (requests.RequestException, ValueError, KeyError, IndexError) as e:
+                # NRAS answering 4xx (not 429) looked at the evidence and rejected it: only --archival may judge it at capture time
+                resp = getattr(e, "response", None)
+                if isinstance(e, requests.HTTPError) and resp is not None and 400 <= resp.status_code < 500 and resp.status_code != 429:
+                    return {**checks, "error": f"NRAS: {e} (NVIDIA rejected the evidence now; --archival judges it at its capture time)",
+                            "outcome": ("cant_certify", "evidence_unavailable")}
                 if archival and isinstance(archival.get("nras"), dict):
                     st_nras, val = _check_nras_archival()
                     if st_nras == "ok":
