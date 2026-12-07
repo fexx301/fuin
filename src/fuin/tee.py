@@ -588,7 +588,7 @@ def check_ground_local(ev, cert: dict) -> dict:
     return {"task": rec["task_id"], "pin": pin, "commit": out["commit"], "flagged": flagged_at}
 
 
-def check_remote(ev, cert: dict) -> str:
+def check_remote(ev, cert: dict, *, archival: dict | None = None, archival_only: bool = False, used=None) -> str:
     """The network half: the OutLayer quote, its task hash, worker approval at the execution's block, the chain record.
     Outages raise RuntimeError / requests / RPC errors, which the verifier defers to CAN'T CERTIFY."""
     from fuin import attestation as A  # local import: attestation pulls in the TDX verifier
@@ -600,7 +600,10 @@ def check_remote(ev, cert: dict) -> str:
     owner_id = cert["registry"]["owner"]
     pool = ThreadPoolExecutor(max_workers=2)
     try:
-        f_quote = pool.submit(A.verify_quote, quote_hex)
+        if A.verify_quote is A._ORIG_VERIFY_QUOTE:
+            f_quote = pool.submit(A.verify_quote, quote_hex, archival=archival, archival_only=archival_only, used=used)
+        else:
+            f_quote = pool.submit(A.verify_quote, quote_hex)
         f_tx = pool.submit(near.rpc, "EXPERIMENTAL_tx_status",
                            {"tx_hash": ev["transaction_hash"], "sender_account_id": owner_id, "wait_until": "FINAL"})
         try:
@@ -641,3 +644,6 @@ def check_remote(ev, cert: dict) -> str:
                 continue
     _need(ev["output"] in outs)
     return f"quote {status}, task hash bound, worker approved at block {rec['block_height']}, request and result on chain"
+
+
+_ORIG_CHECK_REMOTE = check_remote

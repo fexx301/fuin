@@ -48,6 +48,37 @@
     if (typeof s !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4) throw new Refused('certificate_invalid', 'base64');
     const bin = atob(s); return Uint8Array.from(bin, (c) => c.charCodeAt(0));
   };
+  const b64u = (s) => {
+    if (typeof s !== 'string' || !/^[A-Za-z0-9_-]*={0,2}$/.test(s)) throw new Error('bad base64url');
+    const std = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
+    const bin = atob(std); return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  };
+  const MAX_COMPOSE_BYTES = 4 * 1024 * 1024;
+  async function decodeComposeEntry(val) {
+    if (typeof val !== 'string') throw new Refused('certificate_invalid', 'archival.compose_files');
+    if (val.startsWith('gz:')) {
+      const gz = b64(val.slice(3));
+      const ds = new DecompressionStream('gzip');
+      const w = ds.writable.getWriter();
+      const writeP = w.write(gz).then(() => w.close()).catch(() => {});
+      const reader = ds.readable.getReader();
+      const chunks = []; let total = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > MAX_COMPOSE_BYTES) { reader.cancel().catch(() => {}); throw new Refused('certificate_invalid', 'archival.compose_files'); }
+          chunks.push(value);
+        }
+      } catch (e) { if (e instanceof Refused) throw e; throw new Refused('certificate_invalid', 'archival.compose_files'); }
+      await writeP;
+      return concat(chunks);
+    }
+    const raw = b64(val);
+    if (raw.length > MAX_COMPOSE_BYTES) throw new Refused('certificate_invalid', 'archival.compose_files');
+    return raw;
+  }
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const b58decode = (s) => {
     let n = 0n; for (const c of s) { const v = B58.indexOf(c); if (v < 0) throw new Error('bad base58'); n = n * 58n + BigInt(v); }
@@ -347,9 +378,20 @@
     return { ...entry.pcs, pck_certificate_chain: parsed.pemChain };
   }
 
-  // Collateral from the PCCS mirror (cached per FMSPC), then Intel's chain verified per quote.
+  // Collateral from the PCCS mirror (cached per FMSPC), or archival tdx_collaterals at fetched_at, then Intel's chain verified per quote.
   async function tdxVerify(quote, _fallbackKey, cfg, code) {
     const parsed = parseQuoteKey(quote);
+    const arch = cfg._arch;
+    const archMap = arch && arch.tdx_collaterals;
+    const verifyArchival = () => {
+      const entry = parsed && archMap && archMap[parsed.key];
+      if (!entry) throw new Unavailable('archival Intel TDX collateral missing for ' + (parsed ? parsed.key : 'quote'));
+      let res;
+      try { res = root.Dcap.verify(quote, entry.collateral, entry.fetched_at); } catch { throw new Refused(code); }
+      if (cfg._recordArch) cfg._recordArch('tdx', entry.fetched_at);
+      return res;
+    };
+    if (cfg.archivalOnly) return verifyArchival();
     const pccsBase = cfg.pccs.replace(/\/$/, '');
     const ckey = parsed ? `${pccsBase}|${parsed.key}` : null;
     let entry = ckey && COLLATERAL.get(ckey);
@@ -374,19 +416,252 @@
           }
         }
       };
-      if (ckey) {
-        let p = COLLATERAL_INFLIGHT.get(ckey);
-        if (!p) {
-          p = fetchOne().finally(() => COLLATERAL_INFLIGHT.delete(ckey));
-          COLLATERAL_INFLIGHT.set(ckey, p);
+      try {
+        if (ckey) {
+          let p = COLLATERAL_INFLIGHT.get(ckey);
+          if (!p) {
+            p = fetchOne().finally(() => COLLATERAL_INFLIGHT.delete(ckey));
+            COLLATERAL_INFLIGHT.set(ckey, p);
+          }
+          entry = await p;
+        } else {
+          entry = await fetchOne();
         }
-        entry = await p;
-      } else {
-        entry = await fetchOne();
+      } catch (e) {
+        if (e instanceof Unavailable && parsed && archMap && archMap[parsed.key]) return verifyArchival();
+        throw e;
       }
     }
     const coll = materializeCollateral(entry, parsed);
     try { return root.Dcap.verify(quote, coll); } catch (e) { throw new Refused(code); }
+  }
+
+  // ---- Archival NVIDIA NRAS (ES384 against pinned policy/nras-jwks.json) and SLSA Sigstore bundle verification ----
+  const ARCHIVAL_TDX_FIELDS = ['tcb_info_issuer_chain', 'tcb_info', 'tcb_info_signature', 'qe_identity_issuer_chain',
+    'qe_identity', 'qe_identity_signature', 'root_ca_crl', 'pck_crl', 'pck_crl_issuer_chain'];
+  const ARCHIVAL_KEYS = new Set(['v', 'captured_at', 'tdx_collaterals', 'nras', 'compose_files', 'slsa_bundles']);
+
+  function validateArchival(arch, need) {
+    const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    need(isObj(arch), 'archival');
+    need(Object.keys(arch).every((k) => ARCHIVAL_KEYS.has(k)), 'archival');
+    need(arch.v === 'fuin-archival-v1', 'archival.v');
+    need(Number.isInteger(arch.captured_at) && arch.captured_at > 0, 'archival.captured_at');
+    if ('tdx_collaterals' in arch) {
+      need(isObj(arch.tdx_collaterals), 'archival.tdx_collaterals');
+      for (const [k, entry] of Object.entries(arch.tdx_collaterals)) {
+        const w = `archival.tdx_collaterals[${k}]`;
+        need(/^(?:TDX|SGX):[0-9A-F]{12}:(?:platform|processor)$/.test(k), w);
+        need(isObj(entry) && JSON.stringify(Object.keys(entry).sort()) === JSON.stringify(['collateral', 'fetched_at']), w);
+        need(Number.isInteger(entry.fetched_at) && entry.fetched_at > 0, `${w}.fetched_at`);
+        need(isObj(entry.collateral) && !('pck_certificate_chain' in entry.collateral), `${w}.collateral`);
+        for (const f of ARCHIVAL_TDX_FIELDS) need(typeof entry.collateral[f] === 'string' && entry.collateral[f].length > 0, `${w}.collateral.${f}`);
+      }
+    }
+    if ('nras' in arch) {
+      const nr = arch.nras;
+      need(isObj(nr), 'archival.nras');
+      if ('jwks' in nr || 'keys' in nr) throw new Refused('attestation_invalid', 'archival.nras');
+      need(JSON.stringify(Object.keys(nr).sort()) === JSON.stringify(['fetched_at', 'token']), 'archival.nras');
+      need(Number.isInteger(nr.fetched_at) && nr.fetched_at > 0, 'archival.nras.fetched_at');
+      need(typeof nr.token === 'string' && nr.token.split('.').length === 3, 'archival.nras.token');
+    }
+    if ('compose_files' in arch) {
+      need(isObj(arch.compose_files), 'archival.compose_files');
+      for (const [k, v] of Object.entries(arch.compose_files)) {
+        const w = `archival.compose_files[${k}]`;
+        need(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}:.+$/.test(k) && typeof v === 'string', w);
+        b64(v.startsWith('gz:') ? v.slice(3) : v);
+      }
+    }
+    if ('slsa_bundles' in arch) {
+      need(isObj(arch.slsa_bundles), 'archival.slsa_bundles');
+      for (const [k, v] of Object.entries(arch.slsa_bundles)) {
+        need(/^sha256:[0-9a-f]{64}$/.test(k) && isObj(v), `archival.slsa_bundles[${k}]`);
+      }
+    }
+  }
+
+  async function verifyNrasArchival(nr, nonce, nrasJwks) {
+    if (!nr || typeof nr !== 'object' || 'jwks' in nr || 'keys' in nr) return false;
+    const keys = (nrasJwks && Array.isArray(nrasJwks.keys)) ? nrasJwks.keys : [];
+    const parts = String(nr.token || '').split('.');
+    if (parts.length !== 3) return false;
+    let hdr, clm, sig;
+    try {
+      hdr = JSON.parse(dec.decode(b64u(parts[0])));
+      clm = JSON.parse(dec.decode(b64u(parts[1])));
+      sig = b64u(parts[2]);
+    } catch { return false; }
+    if (!hdr || hdr.alg !== 'ES384' || typeof hdr.kid !== 'string' || sig.length !== 96) return false;
+    const jwk = keys.find((k) => k && k.kty === 'EC' && k.crv === 'P-384' && k.kid === hdr.kid && typeof k.x === 'string' && typeof k.y === 'string');
+    if (!jwk) return false;
+    let ok = false;
+    try {
+      const pub = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-384', x: jwk.x, y: jwk.y }, { name: 'ECDSA', namedCurve: 'P-384' }, false, ['verify']);
+      ok = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-384' }, pub, sig, enc.encode(`${parts[0]}.${parts[1]}`));
+    } catch { return false; }
+    if (!ok) return false;
+    const t = Number(nr.fetched_at);
+    return clm && clm.iss === 'https://nras.attestation.nvidia.com'
+      && typeof clm.nbf === 'number' && typeof clm.exp === 'number'
+      && clm.nbf <= t + 300 && clm.exp >= t - 300
+      && String(clm.eat_nonce || '').toLowerCase() === String(nonce).toLowerCase()
+      && clm['x-nvidia-overall-att-result'] === true;
+  }
+
+  function readDer(buf, pos = 0) {
+    const startAll = pos;
+    const tag = buf[pos++];
+    let len = buf[pos++];
+    if (len & 0x80) { const n = len & 0x7f; len = 0; for (let i = 0; i < n; i++) len = (len << 8) | buf[pos++]; }
+    const start = pos, end = pos + len;
+    if (end > buf.length) throw new Error('truncated DER');
+    return { tag, start, end, bytes: buf.subarray(start, end), raw: buf.subarray(startAll, end), next: end };
+  }
+  function derChildren(buf, pos = 0) {
+    const outer = readDer(buf, pos), items = [];
+    let p = outer.start;
+    while (p < outer.end) { const it = readDer(buf, p); items.push(it); p = it.next; }
+    return { outer, items };
+  }
+  function derSigToRaw(derSig, size) {
+    const { items } = derChildren(derSig);
+    if (items.length !== 2) throw new Error('bad ECDSA sig');
+    const pad = (b) => {
+      let x = b;
+      while (x.length > size && x[0] === 0) x = x.subarray(1);
+      if (x.length > size) throw new Error('sig int too big');
+      const o = new Uint8Array(size); o.set(x, size - x.length); return o;
+    };
+    return concat([pad(items[0].bytes), pad(items[1].bytes)]);
+  }
+  function parseX509(der) {
+    const { items: top } = derChildren(der);
+    const tbs = top[0], sigBit = top[2];
+    const sigDer = sigBit.bytes[0] === 0 ? sigBit.bytes.subarray(1) : sigBit.bytes;
+    const { items: ti } = derChildren(tbs.raw);
+    const idx = ti[0].tag === 0xa0 ? 1 : 0;
+    const spki = ti[idx + 5].raw;
+    const extWrap = ti.find((x) => x.tag === 0xa3);
+    const exts = [];
+    if (extWrap) {
+      for (const ex of derChildren(extWrap.bytes).items) {
+        const f = derChildren(ex.raw).items;
+        exts.push({ oidHex: hex(f[0].bytes), val: f[f.length - 1].bytes });
+      }
+    }
+    return { tbsRaw: tbs.raw, sigDer, spki, exts };
+  }
+
+  async function verifySlsaBundleArchival(bundle, digest, sigstoreCas) {
+    try {
+      const env = bundle && bundle.dsseEnvelope;
+      const certB64 = bundle && bundle.verificationMaterial && bundle.verificationMaterial.certificate && bundle.verificationMaterial.certificate.rawBytes;
+      if (!env || typeof env.payload !== 'string' || typeof env.payloadType !== 'string' || !Array.isArray(env.signatures) || !env.signatures.length || typeof certB64 !== 'string') {
+        throw new Refused('provenance_invalid');
+      }
+      const payloadBytes = b64(env.payload);
+      const st = JSON.parse(dec.decode(payloadBytes));
+      if (st.predicateType !== 'https://slsa.dev/provenance/v1') throw new Refused('provenance_invalid');
+      const wantHex = digest.split(':')[1];
+      if (!(st.subject || []).some((s) => s && s.digest && s.digest.sha256 === wantHex)) throw new Refused('provenance_invalid');
+      const leaf = parseX509(b64(certB64));
+      const sanExt = leaf.exts.find((e) => e.oidHex === '551d11');
+      const uris = sanExt ? derChildren(sanExt.val).items.filter((x) => x.tag === 0x86).map((x) => dec.decode(x.bytes)) : [];
+      if (!uris.some((u) => u.startsWith('https://github.com/nearai/'))) throw new Refused('provenance_invalid');
+      const oidcExt = leaf.exts.find((e) => e.oidHex === '2b0601040183bf300108' || e.oidHex === '2b0601040183bf300101');
+      const oidc = oidcExt ? (oidcExt.oidHex.endsWith('08') ? dec.decode(readDer(oidcExt.val).bytes) : dec.decode(oidcExt.val)) : '';
+      if (oidc !== 'https://token.actions.githubusercontent.com') throw new Refused('provenance_invalid');
+      const cas = Array.isArray(sigstoreCas) ? sigstoreCas : [];
+      if (!cas.length) throw new Refused('provenance_invalid');
+      let caOk = false;
+      for (const caB64 of cas) {
+        try {
+          const caSpki = parseX509(b64(caB64)).spki;
+          for (const [curve, hash, sz] of [['P-384', 'SHA-384', 48], ['P-256', 'SHA-256', 32]]) {
+            try {
+              const caKey = await crypto.subtle.importKey('spki', caSpki, { name: 'ECDSA', namedCurve: curve }, false, ['verify']);
+              if (await crypto.subtle.verify({ name: 'ECDSA', hash }, caKey, derSigToRaw(leaf.sigDer, sz), leaf.tbsRaw)) { caOk = true; break; }
+            } catch { /* try next curve */ }
+          }
+          if (caOk) break;
+        } catch { /* try next CA */ }
+      }
+      if (!caOk) throw new Refused('provenance_invalid');
+      const pt = env.payloadType;
+      const pae = concat([enc.encode(`DSSEv1 ${pt.length} ${pt} ${payloadBytes.length} `), payloadBytes]);
+      const dsseSigDer = b64(env.signatures[0].sig);
+      let dsseOk = false;
+      for (const [curve, hash, sz] of [['P-256', 'SHA-256', 32], ['P-384', 'SHA-384', 48]]) {
+        try {
+          const lk = await crypto.subtle.importKey('spki', leaf.spki, { name: 'ECDSA', namedCurve: curve }, false, ['verify']);
+          if (await crypto.subtle.verify({ name: 'ECDSA', hash }, lk, derSigToRaw(dsseSigDer, sz), pae)) { dsseOk = true; break; }
+        } catch { /* try next curve */ }
+      }
+      if (!dsseOk) throw new Refused('provenance_invalid');
+      const bd = (st.predicate || {}).buildDefinition || {}, wf = (bd.externalParameters || {}).workflow || {};
+      const commit = ((bd.resolvedDependencies || []).find((d) => d && d.digest && d.digest.gitCommit) || {}).digest?.gitCommit || null;
+      return { builder: uris[0], repository: wf.repository, workflow: wf.path, commit };
+    } catch (e) {
+      if (e instanceof Refused) throw e;
+      throw new Refused('provenance_invalid');
+    }
+  }
+
+  async function verifyArchivalIntegrity(cert, arch, cfg) {
+    const r = cert.run, nonce = r.preflight_nonce.toLowerCase();
+    const usedSigners = new Set(r.items.map((it) => String(it.signature.signing_address).toLowerCase()));
+    const activeReps = r.model_report.model_attestations.filter((x) => usedSigners.has(String(x.signing_address).toLowerCase()) && x.model_name === r.model_id);
+    const reps = activeReps.length ? activeReps : r.model_report.model_attestations.filter((x) => usedSigners.has(String(x.signing_address).toLowerCase()));
+    if ('nras' in arch) {
+      if (!(await verifyNrasArchival(arch.nras, nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
+    }
+    const tc = arch.tdx_collaterals || {};
+    if (Object.keys(tc).length && root.Dcap) {
+      for (const rep of reps) {
+        for (const qhex of [rep.intel_quote, rep.compose_manager_attestation && rep.compose_manager_attestation.quote]) {
+          if (!qhex) continue;
+          const q = unhex(qhex), parsed = parseQuoteKey(q);
+          if (parsed && tc[parsed.key]) {
+            const entry = tc[parsed.key];
+            try { root.Dcap.verify(q, entry.collateral, entry.fetched_at); } catch { throw new Refused('attestation_invalid', 'archival.tdx_collaterals'); }
+          }
+        }
+      }
+      const ev = r.evidence || {};
+      for (const ek of ['tee_score', 'tee_ground', 'tee_asked', 'tee_asked_check']) {
+        const tq = ev[ek] && ev[ek].record && ev[ek].record.tdx_quote;
+        if (typeof tq !== 'string') continue;
+        const q = b64(tq), parsed = parseQuoteKey(q);
+        if (parsed && tc[parsed.key]) {
+          const entry = tc[parsed.key];
+          try { root.Dcap.verify(q, entry.collateral, entry.fetched_at); } catch { throw new Refused('tee_attestation_invalid', 'archival.tdx_collaterals'); }
+        }
+      }
+    }
+    const cf = arch.compose_files || {};
+    if (Object.keys(cf).length) {
+      for (const rep of reps) {
+        const cma = rep.compose_manager_attestation;
+        if (!cma || !Array.isArray(cma.actions)) continue;
+        let repo;
+        try { repo = JSON.parse(rep.info.tcb_info.app_compose).docker_compose_file.match(/GITHUB_REPO=https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?\s/)[1]; }
+        catch { continue; }
+        for (const act of cma.actions) {
+          if (!act || !act.commit || !act.file) continue;
+          const ck = `${repo}@${act.commit}:${act.file}`;
+          if (ck in cf) {
+            const raw = await decodeComposeEntry(cf[ck]);
+            if (act.file_sha256 && hex(await sha256(raw)) !== act.file_sha256) throw new Refused('attestation_invalid', 'archival.compose_files');
+          }
+        }
+      }
+    }
+    const sb = arch.slsa_bundles || {};
+    for (const [digest, bundle] of Object.entries(sb)) {
+      await verifySlsaBundleArchival(bundle, digest, cfg.sigstoreCas);
+    }
   }
 
   // ---- deployment trace: port of fuin/provenance.py trace(). NEAR's compose-manager attests its own action log with a
@@ -406,7 +681,17 @@
   class Untraced extends Error {}  // no log, or no deployed service serves the model: CAN'T CERTIFY deployment_untraced
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-  async function fetchComposeBytes(repo, commit, file) {
+  async function fetchComposeBytes(repo, commit, file, cfg) {
+    const arch = cfg && cfg._arch;
+    const cf = arch && arch.compose_files;
+    const ck = `${repo}@${commit}:${file}`;
+    const readArchival = async () => {
+      if (!cf || !(ck in cf)) throw new Unavailable(`archival compose file missing: ${ck}`);
+      const bytes = await decodeComposeEntry(cf[ck]);
+      if (cfg._recordArch) cfg._recordArch('compose', arch.captured_at);
+      return bytes;
+    };
+    if (cfg && cfg.archivalOnly) return readArchival();
     const key = `${repo}\0${commit}\0${file}`;
     const hit = COMPOSE_BYTES.get(key);
     if (hit) return hit;
@@ -422,7 +707,10 @@
       })().finally(() => COMPOSE_INFLIGHT.delete(key));
       COMPOSE_INFLIGHT.set(key, p);
     }
-    return p;
+    try { return await p; } catch (e) {
+      if ((e instanceof Unavailable || e instanceof Untraced) && cf && (ck in cf)) return readArchival();
+      throw e;
+    }
   }
 
   async function traceDeployment(rep, nonce, tdModel, cfg) {
@@ -442,9 +730,9 @@
     catch { throw new Untraced('measured app_compose pins no GITHUB_REPO'); }
 
     const compose = async (a) => {
-      const bytes = await fetchComposeBytes(repo, a.commit, a.file);
+      const bytes = await fetchComposeBytes(repo, a.commit, a.file, cfg);
       const digest = hex(await sha256(bytes));
-      // Check file_sha256 on EVERY read (fresh or cached).
+      // Check file_sha256 on EVERY read (fresh, cached, or archival).
       if (a.file_sha256) req(digest === a.file_sha256, 'attestation_invalid');
       let doc = COMPOSE_YAML.get(digest);
       if (!doc) {
@@ -455,10 +743,11 @@
     };
 
     const prefetch = async (actionsList) => {
+      if (cfg && cfg.archivalOnly) return;
       const seen = new Set(), jobs = [];
       for (const a of actionsList) {
         const k = `${repo}\0${a.commit}\0${a.file}`;
-        if (!seen.has(k) && !COMPOSE_BYTES.has(k)) { seen.add(k); jobs.push(fetchComposeBytes(repo, a.commit, a.file)); }
+        if (!seen.has(k) && !COMPOSE_BYTES.has(k)) { seen.add(k); jobs.push(fetchComposeBytes(repo, a.commit, a.file, cfg)); }
       }
       if (jobs.length > 1) await Promise.allSettled(jobs);
     };
@@ -629,8 +918,15 @@
   function validate(c, S) {
     const need = (cond, where) => { if (!cond) throw new Refused('certificate_invalid', where); };
     const n32 = (v, w) => need(isHex32(v), w), num = (v, w) => need(Number.isInteger(v) && v >= 0, w), str = (v, w) => need(typeof v === 'string' && v.length > 0 && v.length <= 4096, w);
-    need(c && typeof c === 'object' && !Array.isArray(c) && c.version === 1, 'top');
-    need(JSON.stringify(Object.keys(c).sort()) === JSON.stringify(['audit', 'benchmark', 'registry', 'run', 'version']), 'top');
+    need(c && typeof c === 'object' && !Array.isArray(c) && (c.version === 1 || c.version === 2), 'top');
+    const topKeys = Object.keys(c).sort();
+    if (c.version === 1) {
+      need(JSON.stringify(topKeys) === JSON.stringify(['audit', 'benchmark', 'registry', 'run', 'version']), 'top');
+    } else {
+      const want = 'archival' in c ? ['archival', 'audit', 'benchmark', 'registry', 'run', 'version'] : ['audit', 'benchmark', 'registry', 'run', 'version'];
+      need(JSON.stringify(topKeys) === JSON.stringify(want), 'top');
+      if ('archival' in c) validateArchival(c.archival, need);
+    }
     const { registry: reg, benchmark: b, run: r, audit: a } = c;
     for (const k of ['network', 'account', 'code_hash', 'owner']) str(reg && reg[k], 'registry.' + k);
     str(b.id, 'benchmark.id'); n32(b.root, 'benchmark.root'); n32(b.policy_hash, 'benchmark.policy_hash');
@@ -695,15 +991,24 @@
   async function verify(cert, cfg, onStep = () => {}) {
     configureRpc(cfg);
     const S = cfg.supported, deferred = [];
-    let attMode = 'none';  // live: TDX checked here · recorded: shown from fuin verify · none: not checked
+    const usedArch = new Map();
+    const recordArch = (svc, ts) => { const t = Number(ts); const prev = usedArch.get(svc); if (prev == null || t < prev) usedArch.set(svc, t); };
+    let attMode = 'none', gpuMode = 'none';  // live/archival/recorded/none
     let teeMode = 'none', groundMode = 'none', zeroReveal = false;  // teeMode live: the TEE score's OutLayer record checked here
-    let traceMode = 'none';  // live: the deployment trace replayed here
-    let step = '';
+    let traceMode = 'none';  // live/archival/none
+    let step = '', archChecked = false, activeArch = null, runCfg = cfg;
     const start = async (id) => { step = id; await onStep(id, 'running', ''); };
     const pass = async (detail) => onStep(step, 'pass', detail);
     const local = async (id, fn) => { await start(id); await pass(await fn()); };
     try {
-      await start('schema'); validate(cert, S); await pass('every field has the right type and form');
+      await start('schema'); validate(cert, S);
+      const inlineArch = cert.version === 2 && 'archival' in cert ? cert.archival : null;
+      activeArch = inlineArch || cfg.archival || null;
+      if (!inlineArch && cfg.archival != null) {
+        validateArchival(cfg.archival, (cond, where) => { if (!cond) throw new Refused('certificate_invalid', where); });
+      }
+      runCfg = { ...cfg, _arch: activeArch, _recordArch: recordArch };
+      await pass('every field has the right type and form');
       const { benchmark: b, run: r, audit: a } = cert, n = b.n, items = r.items, tr = zeroReveal = isTee(b.policy, S);
       await start('model');
       if (!cfg.attested.includes(r.model_id)) throw new CantCertify(/^(openai|anthropic|google|xai)\//.test(r.model_id) ? 'model_not_tee' : 'policy_unsupported');
@@ -817,6 +1122,13 @@
         try { await root.DcapReady; } catch { /* falls back below */ }
       }
 
+      // Inline v2 archival blocks and explicit archivalOnly sidecars are always verified locally before network calls,
+      // so tampered archival evidence is REFUSED even if live services are up or RPC is down.
+      if (activeArch && (cert.version === 2 && 'archival' in cert || cfg.archivalOnly)) {
+        await verifyArchivalIntegrity(cert, activeArch, runCfg);
+        archChecked = true;
+      }
+
       const runGroup = async (fn) => {
         const gd = [];
         try {
@@ -830,7 +1142,7 @@
       };
 
       const attestAndTraceGroup = async (gd) => {
-        const gpu = cfg.recorded ? 'GPU (NVIDIA NRAS): recorded by fuin verify, not checked here'
+        let gpu = cfg.recorded ? 'GPU (NVIDIA NRAS): recorded by fuin verify, not checked here'
           : 'GPU (NVIDIA NRAS blocks browsers): not checked here; run fuin verify';
         const approvedTd = new Map();
         const reps = r.model_report.model_attestations.filter((x) => used.has(String(x.signing_address).toLowerCase()));
@@ -840,7 +1152,7 @@
           try {
             const out = [], accepted = [];
             for (const rep of reps) {
-              const res = await tdxVerify(unhex(rep.intel_quote), rep.intel_quote, cfg, 'attestation_invalid');
+              const res = await tdxVerify(unhex(rep.intel_quote), rep.intel_quote, runCfg, 'attestation_invalid');
               req(res.status !== 'Revoked', 'tcb_revoked');
               const td = res.report.TD10 || res.report.TD15; req(!!td, 'attestation_invalid');
               const signer = String(rep.signing_address).toLowerCase().replace(/^0x/, '');
@@ -871,6 +1183,22 @@
             } else {
               acceptedRep = accepted[0].rep; approvedTd.set(String(acceptedRep.signing_address).toLowerCase(), accepted[0].td);
             }
+            if (cfg.archivalOnly) {
+              if (!activeArch || !activeArch.nras) {
+                gd.push(['evidence_unavailable', 'archival NVIDIA NRAS verdict missing']);
+                await onStep('attestation', 'skip', 'unavailable: archival NVIDIA NRAS verdict missing');
+                return;
+              }
+              if (!(await verifyNrasArchival(activeArch.nras, r.preflight_nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
+              recordArch('nras', activeArch.nras.fetched_at);
+              gpuMode = 'archival';
+              gpu = 'GPU (NVIDIA NRAS): verified in your browser from archival token against pinned policy/nras-jwks.json';
+            } else if (!cfg.recorded && activeArch && activeArch.nras) {
+              if (!(await verifyNrasArchival(activeArch.nras, r.preflight_nonce, cfg.nrasJwks))) throw new Refused('attestation_invalid', 'archival.nras');
+              recordArch('nras', activeArch.nras.fetched_at);
+              gpuMode = 'archival';
+              gpu = 'GPU (NVIDIA NRAS): verified in your browser from archival token against pinned policy/nras-jwks.json';
+            }
             attMode = 'live';
             await onStep('attestation', 'pass', `TDX checked in your browser: ${out.join('; ')}. ${gpu}`);
           } catch (e) {
@@ -886,7 +1214,16 @@
         if (attMode === 'live' && tdModel) {
           await onStep('trace', 'running', '');
           try {
-            const trRes = await traceDeployment(rep0, r.preflight_nonce, tdModel, cfg); traceMode = 'live';
+            const trRes = await traceDeployment(rep0, r.preflight_nonce, tdModel, runCfg); traceMode = 'live';
+            if (cfg.archivalOnly && activeArch && activeArch.slsa_bundles) {
+              for (const x of trRes.services) {
+                const dm = String(x.image).match(/(sha256:[0-9a-f]{64})$/);
+                if (dm && activeArch.slsa_bundles[dm[1]]) {
+                  await verifySlsaBundleArchival(activeArch.slsa_bundles[dm[1]], dm[1], cfg.sigstoreCas);
+                  recordArch('slsa', activeArch.captured_at);
+                }
+              }
+            }
             await onStep('trace', 'pass', `compose-manager log (quote ${trRes.status}) → ${trRes.repo}: ` + trRes.services.slice(0, 2).map((x) => `${x.service} @${x.tag} ${x.file} image …${x.image.slice(-12)} weights ${x.weights.split('/').pop()}`
               + (x.adapter ? ` + LoRA adapter ${x.adapter.weights || x.adapter.path}${x.adapter.revision ? ' rev ' + x.adapter.revision.slice(0, 10) : ''}` : '')
               + (x.loras.length ? ` (same instance also serves LoRA adapters under other names: ${x.loras.join(', ')})` : '')).join('; ')
@@ -980,7 +1317,7 @@
         if (!root.Dcap) { await onStep('tee', 'skip', 'record matches the certificate, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.'); return; }
         await onStep('tee', 'running', '');
         try {
-          const detail = await teeRemote(teeEv, cert, cfg); teeMode = 'live';
+          const detail = await teeRemote(teeEv, cert, runCfg); teeMode = 'live';
           const u = teeInfo.unreadable, lost = u == null ? '' : `; ${u} unreadable answer${u === 1 ? '' : 's'} (counted inside the TEE)`;
           await onStep('tee', 'pass', `all ${n} items rebuilt and re-scored inside an OutLayer TDX enclave by scorer ${teeInfo.pin.slice(0, 12)}… (task ${teeInfo.task}): total ${r.total_score}/${n} and both roots match${lost}; ${detail}`);
         } catch (e) {
@@ -996,7 +1333,7 @@
         if (!checkInfo) return;
         await onStep('asked', 'running', '');
         try {
-          const [detail, , lock] = await Promise.all([teeRemote(askedEv, cert, cfg), teeRemote(checkEv, cert, cfg), askedLock(cert, cfg)]);
+          const [detail, , lock] = await Promise.all([teeRemote(askedEv, cert, runCfg), teeRemote(checkEv, cert, runCfg), askedLock(cert, cfg)]);
           const rt = askedInfo.retried, u = askedInfo.unreadable;
           teeMode = 'live';
           await onStep('asked', 'pass', `all ${n} answers asked once inside an OutLayer TDX enclave by asker ${askedInfo.pin.slice(0, 12)}… in ${askedInfo.project} (aggregate task ${askedInfo.task}): `
@@ -1015,7 +1352,7 @@
         if (!root.Dcap) { await onStep('ground', 'skip', 'record matches the sealed root, but its quote is not checked here: the Intel TDX verifier did not load. Run fuin verify.'); return; }
         await onStep('ground', 'running', '');
         try {
-          const detail = await teeRemote(groundEv, cert, cfg), f = groundInfo.flagged; groundMode = 'live';
+          const detail = await teeRemote(groundEv, cert, runCfg), f = groundInfo.flagged; groundMode = 'live';
           await onStep('ground', 'pass', `${n - f.length}/${n} answer keys appear in their cited line of near/docs at ${groundInfo.commit.slice(0, 8)}, checked inside an OutLayer TDX enclave by build ${groundInfo.pin.slice(0, 12)}… (task ${groundInfo.task})`
             + (f.length ? `; ${f.length} flagged, not checked (a derived answer or a broader alternative): item${f.length === 1 ? '' : 's'} ${f.join(', ')}` : '') + `; ${detail}`);
         } catch (e) {
@@ -1042,10 +1379,14 @@
       await onStep(step, 'fail', 'certificate_invalid'); return { outcome: 'REFUSED', code: 'certificate_invalid', where: String(e && e.message).slice(0, 120) };
     }
     if (deferred.length) return { outcome: 'CANT_CERTIFY', code: deferred[0][0], detail: deferred[0][1] };
+    if (usedArch.size > 0 && activeArch && !archChecked) {
+      try { await verifyArchivalIntegrity(cert, activeArch, runCfg); }
+      catch (e) { if (e instanceof Refused) return { outcome: 'REFUSED', code: e.code, where: e.where }; throw e; }
+    }
     const n = cert.benchmark.n, au = auditSize(n);
     if (attMode === 'none') return { outcome: 'PARTIAL', code: 'attestation not checked', attestation: attMode };
     if (zeroReveal && teeMode !== 'live') return { outcome: 'PARTIAL', code: 'TEE score not checked in this browser', attestation: attMode, tee: teeMode };
-    if (!cfg.recorded) return { outcome: 'PARTIAL', code: traceMode === 'live' ? 'GPU not checked in a browser' : 'GPU and deployment trace not checked in a browser', attestation: attMode, gpu: 'not checked', trace: traceMode };
+    if (!cfg.recorded && gpuMode !== 'archival') return { outcome: 'PARTIAL', code: traceMode === 'live' ? 'GPU not checked in a browser' : 'GPU and deployment trace not checked in a browser', attestation: attMode, gpu: 'not checked', trace: traceMode };
     const tee = `every item rebuilt and re-scored inside an OutLayer TDX enclave (checked here)`;
     const askedRound = isAsked(cert.benchmark.policy, cfg.supported);
     const rt = askedRound && cert.run.evidence.tee_asked ? cert.run.evidence.tee_asked.output.retried : 0;
@@ -1053,7 +1394,11 @@
       + (rt ? `${rt} ask${rt === 1 ? '' : 's'} retried after a timeout, so a single draw per item could differ from this total by at most ${rt}` : 'no ask retried, so each item is a single draw') + `; nothing revealed, all ${n} items stay private`
       : zeroReveal ? `${tee}: the total is exact under the TEE trust assumptions; nothing revealed, all ${n} items stay private`
       : `audit passed ${au.k}/${n}; detection power ${(au.p * 100).toFixed(4)}% for ≥${au.d} incorrect scores (not the probability the total is correct)${teeMode === 'live' ? '; ' + tee : ''}`;
-    return { outcome: 'VERIFIED', attestation: attMode, gpu: 'recorded', tee: teeMode, ground: groundMode, trace: traceMode, scope };
+    const archivalOut = usedArch.size > 0 ? (() => {
+      const asOfUnix = Math.min(...usedArch.values());
+      return { as_of: new Date(asOfUnix * 1000).toISOString().replace(/\.\d+Z$/, 'Z'), as_of_unix: asOfUnix, services: [...usedArch.keys()].sort() };
+    })() : undefined;
+    return { outcome: 'VERIFIED', attestation: attMode, gpu: gpuMode === 'archival' ? 'archival' : 'recorded', tee: teeMode, ground: groundMode, trace: traceMode, scope, ...(archivalOut ? { archival: archivalOut } : {}) };
   }
 
   function resetCaches() {

@@ -6,4 +6,4 @@ const init = () => { if (!ready) { initSync({ module: Uint8Array.from(atob(wasmB
 // it is signed by Intel and checked by verify(), so the mirror is only transport. Split so callers can tell an
 // unavailable service (collateral) from invalid evidence (verify).
 export async function collateral(quoteBytes, pccsUrl) { init(); return js_get_collateral(pccsUrl, quoteBytes); }
-export function verify(quoteBytes, coll) { init(); return js_verify(quoteBytes, coll, BigInt(Math.floor(Date.now() / 1000))); }
+export function verify(quoteBytes, coll, nowSec) { init(); return js_verify(quoteBytes, coll, BigInt(nowSec ?? Math.floor(Date.now() / 1000))); }

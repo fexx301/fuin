@@ -180,7 +180,7 @@
     return verifier;
   }
 
-  /* ---------------- lazy certificate loading ---------------- */
+  /* ---------------- lazy certificate & archival sidecar loading ---------------- */
   async function loadCert(entry) {
     if (entry.cert) return entry.cert;
     const key = entry.cert_file;
@@ -192,6 +192,20 @@
       CERT_CACHE.set(key, cert);
       return cert;
     }).finally(() => CERT_INFLIGHT.delete(key));
+    CERT_INFLIGHT.set(key, p);
+    return p;
+  }
+  async function loadArchival(entry) {
+    if (!entry || !entry.archival_file) return null;
+    const key = entry.archival_file;
+    if (CERT_CACHE.has(key)) return CERT_CACHE.get(key);
+    if (CERT_INFLIGHT.has(key)) return CERT_INFLIGHT.get(key);
+    const p = fetch(key).then(async (r) => {
+      if (!r.ok) return null;
+      const arch = await r.json();
+      CERT_CACHE.set(key, arch);
+      return arch;
+    }).catch(() => null).finally(() => CERT_INFLIGHT.delete(key));
     CERT_INFLIGHT.set(key, p);
     return p;
   }
@@ -233,7 +247,7 @@
   ];
   const clone = (x) => JSON.parse(JSON.stringify(x));
   const utf8b64 = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
-  let current = null, running = 0, gpuRecorded = false;
+  let current = null, running = 0, gpuRecorded = false, archivalMode = false;
   const CHEATS = [
     ['Edit an answer', 'Rewrites a revealed answer after the model signed it.', async (c) => {
       const x = c.audit.reveals[0], j = JSON.parse(new TextDecoder().decode(b64Bytes(x.response_b64)));
@@ -267,7 +281,9 @@
     const li = $('#ck-' + id); if (!li) return;
     li.className = state === 'running' ? 'active running' : state;
     $('.ic', li).textContent = state === 'pass' ? '✓' : state === 'fail' ? '✕' : state === 'info' || state === 'skip' ? '!' : state === 'na' ? '–' : '';
-    $('.st', li).textContent = id === 'attestation' && state === 'pass' ? `TDX checked now · GPU ${gpuRecorded ? 'recorded' : 'not checked'}`
+    const gpuArch = id === 'attestation' && state === 'pass' && /from archival token/.test(detail || '');
+    $('.st', li).textContent = id === 'attestation' && state === 'pass'
+      ? (gpuArch ? 'TDX + GPU checked (archival)' : `TDX checked now · GPU ${gpuRecorded ? 'recorded' : 'not checked'}`)
       : label || ({ pass: 'checked now', fail: 'failed', info: 'recorded evidence', skip: 'not checked', na: "doesn't apply", running: '' }[state] ?? '');
     if (detail) $('.dt', li).textContent = detail;
   }
@@ -277,8 +293,13 @@
     const live = res.outcome === 'VERIFIED' && res.attestation === 'live';
     const cls = live ? 'ok' : res.outcome === 'REFUSED' ? 'bad' : 'cant';
     const title = res.outcome === 'CANT_CERTIFY' ? "CAN'T CERTIFY" : res.outcome === 'PARTIAL' ? 'PARTLY CHECKED' : res.outcome;
-    const now = ['TDX', res.trace === 'live' ? 'trace' : '', res.tee === 'live' ? 'TEE score' : ''].filter(Boolean);
-    const sub = res.outcome === 'VERIFIED' ? (live ? `${now.length > 1 ? now.slice(0, -1).join(', ') + ' and ' + now[now.length - 1] : now[0]} checked now · GPU ${res.trace === 'live' ? '' : 'and trace '}recorded` : 'attestation recorded, not checked here') : res.code;
+    const now = ['TDX', res.gpu === 'archival' ? 'GPU' : '', res.trace === 'live' ? 'trace' : '', res.tee === 'live' ? 'TEE score' : ''].filter(Boolean);
+    const joined = now.length > 1 ? now.slice(0, -1).join(', ') + ' and ' + now[now.length - 1] : now[0];
+    const sub = res.outcome === 'VERIFIED'
+      ? (res.archival
+        ? `archival, evidence as of ${res.archival.as_of} · ${joined} checked here`
+        : (live ? `${joined} checked now · GPU ${res.trace === 'live' ? '' : 'and trace '}recorded` : 'attestation recorded, not checked here'))
+      : res.code;
     s.innerHTML = ''; s.append(title, h('small', {}, sub));
     s.classList.add('show', cls);
     $('#announce').textContent = `${title}: ${sub}`;
@@ -326,10 +347,15 @@
     head(entry, cert);
     const vf = await ensureVerifier();
     if (id !== running) return;
+    const sidecar = (cert.version === 1 && entry.archival_file) ? await loadArchival(entry) : null;
+    if (id !== running) return;
+    const useArchivalOnly = archivalMode && !!(sidecar || (cert.version === 2 && cert.archival));
     const res = await vf.verify(cert, {
       supported: F.supported, attested: F.attested_models, registry: F.registry,
       rpc: F.rpc, pccs: F.pccs,
       attestationPolicy: F.attestation_policy, tee: F.tee, recorded: recordedLine(entry, !!mutate),
+      nrasJwks: F.nras_jwks, sigstoreCas: F.sigstore_cas,
+      archival: sidecar, archivalOnly: useArchivalOnly,
     }, (stepId, st, d, lbl) => { if (id === running) onStep(stepId, st, d, lbl); });
     if (id !== running) return;
     const ev = (cert.run && cert.run.evidence) || {}, zr = zeroRevealCert(cert);
@@ -357,7 +383,10 @@
     const cheat = $('#cheat');
     CHEATS.forEach(([label, tip, fn, need]) => { const c = h('button', { class: 'chip', title: tip, 'aria-pressed': 'false' }, label); if (need) { c.dataset.need = need; c.dataset.tip = tip; } c.addEventListener('click', () => { press(cheat, c); run(current, fn); }); cheat.append(c); });
     const fit = (e) => cheat.querySelectorAll('[data-need]').forEach((b) => { b.disabled = !canCheat(e, b.dataset.need); b.title = b.disabled ? 'not applicable: this certificate has none' : b.dataset.tip; });
-    const reset = h('button', { class: 'chip reset' }, 'Reset'); reset.addEventListener('click', () => { press(cheat, null); run(current); }); cheat.append(reset);
+    const archBtn = h('button', { class: 'chip reset', 'aria-pressed': 'false', title: 'Verify TDX collateral, NVIDIA GPU token, compose files and SLSA provenance from archival evidence instead of live Intel/GitHub' }, 'Archival');
+    archBtn.addEventListener('click', () => { archivalMode = !archivalMode; archBtn.classList.toggle('on', archivalMode); archBtn.setAttribute('aria-pressed', String(archivalMode)); run(current); });
+    cheat.append(archBtn);
+    const reset = h('button', { class: 'chip reset' }, 'Reset'); reset.addEventListener('click', () => { press(cheat, null); archivalMode = false; archBtn.classList.remove('on'); archBtn.setAttribute('aria-pressed', 'false'); run(current); }); cheat.append(reset);
     const again = h('button', { class: 'chip reset' }, 'Run again'); again.addEventListener('click', () => run(current)); cheat.append(again);
     function select(btn, e) { document.querySelectorAll('.cert-btn').forEach((x) => { x.classList.remove('on'); x.setAttribute('aria-pressed', 'false'); }); btn.classList.add('on'); btn.setAttribute('aria-pressed', 'true'); press(cheat, null); fit(e); run(e); }
     const file = $('#file'), drop = $('#drop');

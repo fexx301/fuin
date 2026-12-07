@@ -13,7 +13,8 @@ step() { printf '\n== %s\n' "$1"; }
 step "1/5 verify the real certificates (expect VERIFIED for each)"
 tmp=$(mktemp -d)
 workers=${FUIN_REVIEW_WORKERS:-3}  # independent network-bound checks, rolling worker pool: public RPCs throttle bursts
-certs=(examples/cert-*.json)
+certs=()
+for c in examples/cert-*.json; do [[ "$c" == *.archival.json ]] || certs+=("$c"); done
 pids=()
 for c in "${certs[@]}"; do
   while [ "${#pids[@]}" -ge "$workers" ]; do

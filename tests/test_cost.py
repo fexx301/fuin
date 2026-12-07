@@ -29,6 +29,8 @@ def test_catalog_prices_are_dollars_per_token(monkeypatch):
 def test_the_bound_is_never_below_what_a_published_answer_used():
     seen = 0
     for f in glob.glob(str(ROOT / "examples" / "cert-*.json")):
+        if f.endswith(".archival.json"):
+            continue
         c = json.loads(Path(f).read_text())
         cap = c["benchmark"]["policy"]["models"][c["run"]["model_id"]]["max_tokens"]
         for x in c["audit"].get("reveals") or []:

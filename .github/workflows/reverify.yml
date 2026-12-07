@@ -30,7 +30,8 @@ jobs:
           export FUIN_CACHE_DIR="$PWD/.fuin-cache"
           tmp=$(mktemp -d)
           workers=${FUIN_REVIEW_WORKERS:-3}
-          certs=(examples/cert-*.json)
+          certs=()
+          for c in examples/cert-*.json; do [[ "$c" == *.archival.json ]] || certs+=("$c"); done
           pids=()
           for c in "${certs[@]}"; do
             while [ "${#pids[@]}" -ge "$workers" ]; do

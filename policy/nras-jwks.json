@@ -1,0 +1,49 @@
+{
+ "version": "nras-jwks-v1",
+ "source": "https://nras.attestation.nvidia.com/.well-known/jwks.json",
+ "issuer": "https://nras.attestation.nvidia.com",
+ "recorded_utc": "2026-12-07T12:57:52Z",
+ "note": "Append-only, human-reviewed NVIDIA NRAS ES384 (P-384) signing keys. Never read signing keys from a certificate.",
+ "keys": [
+  {
+   "kty": "EC",
+   "crv": "P-384",
+   "kid": "nv-eat-kid-prod-20261207114405962-0f88016e-7275-4298-a9ac-a405dd1e4269",
+   "x": "K6Q8A76DXvCw6zK7RbVbpzu_DRc4udb_V78pZ--sPL_Hf1AYoPeUfvmRn_L26Tdt",
+   "y": "rP0bQNc22uGhvIi7SwXUOIBFZAv-bkymdoarmz0gPrZ4eQH_hrBnrCbb6O_9gnsL",
+   "not_before_utc": "2026-12-07T11:33:53Z",
+   "not_after_utc": "2026-12-07T23:34:23Z",
+   "issuer_cn": "C=US,O=NVIDIA Corporation,CN=NVIDIA Attestation Service GPU Intermediate 004"
+  },
+  {
+   "kty": "EC",
+   "crv": "P-384",
+   "kid": "nv-eat-kid-prod-20261207114525924-790e899a-05ae-4250-ae56-333b8b78edd8",
+   "x": "e5YLFUssySd254dRiDSMY-bTGVjmdffMU89eFL3xBm97k8S67gbr39KAgF3mH47T",
+   "y": "Gh3umxUfM4wBXN7sc44ieNZBe5qtVsNWaEAoCs8I4uQcHycKaOu7rzseavBtu2fV",
+   "not_before_utc": "2026-12-07T11:35:02Z",
+   "not_after_utc": "2026-12-07T23:35:32Z",
+   "issuer_cn": "C=US,O=NVIDIA Corporation,CN=NVIDIA Attestation Service GPU Intermediate 004"
+  },
+  {
+   "kty": "EC",
+   "crv": "P-384",
+   "kid": "nv-eat-kid-prod-20261207114551512-5ccb1817-e4c0-415c-bf97-3b5239705936",
+   "x": "ZaeZFyyXetVoWLkdfXt2NbzOLsHM-s8xo9LnvNc0bB0NVMNRHXqCB9eDP184Xwai",
+   "y": "KsjxB5htdOsXpTn592zVaJICGEWZ2AGsfO3trOtkwdEGg-Z_5cXKneIy2a91C7KK",
+   "not_before_utc": "2026-12-07T11:35:28Z",
+   "not_after_utc": "2026-12-07T23:35:58Z",
+   "issuer_cn": "C=US,O=NVIDIA Corporation,CN=NVIDIA Attestation Service GPU Intermediate 004"
+  },
+  {
+   "kty": "EC",
+   "crv": "P-384",
+   "kid": "nv-eat-kid-prod-20261207114652601-efb743b3-daf8-4b77-ae67-0f99a1baffe0",
+   "x": "6T5daIMrhxtT6rtbM-Mb3pyegGujpXdeFFxGoLkT4pWOHymG4-FxdYKxMQamWFco",
+   "y": "P_y9YMOWIXw_4uBA3DJ6CI2d23eB-b736MgUf6SBI68D2mGU9h-qBUmbKvnQt_M7",
+   "not_before_utc": "2026-12-07T11:36:33Z",
+   "not_after_utc": "2026-12-07T23:37:03Z",
+   "issuer_cn": "C=US,O=NVIDIA Corporation,CN=NVIDIA Attestation Service GPU Intermediate 004"
+  }
+ ]
+}

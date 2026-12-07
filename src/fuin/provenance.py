@@ -12,6 +12,7 @@ from a GitHub Actions workflow in NEAR AI's organisation. Credential-free (raw.g
 sigstore's TUF repository).
 """
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -76,6 +77,10 @@ _COMPOSE_GUARD = threading.Lock()
 _COMPOSE_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
 _COMPOSE_BYTES: dict[tuple[str, str, str], bytes] = {}  # (repo, commit, file) -> raw bytes; file_sha256 is still checked on every read
 _COMPOSE_YAML: dict[str, dict] = {}  # sha256(raw) -> parsed YAML dict
+
+
+def compose_key(repo: str, commit: str, path: str) -> str:
+    return f"{repo}@{commit}:{path}"
 
 
 def _compose_lock(key: tuple[str, str, str]) -> threading.Lock:
@@ -162,7 +167,8 @@ def _prefetch_compose(repo: str, coords: list[tuple[str, str]]) -> None:
                 pass
 
 
-def trace(report: dict, nonce_hex: str, td_model: dict | None = None) -> dict:
+def trace(report: dict, nonce_hex: str, td_model: dict | None = None, *,
+          archival: dict | None = None, archival_only: bool = False, used=None) -> dict:
     """Returns {"repo", "services": [...], "cm_quote_status"}; raises TraceInvalid, TraceUnavailable or requests errors."""
     cma = report.get("compose_manager_attestation")
     if not cma:
@@ -172,7 +178,10 @@ def trace(report: dict, nonce_hex: str, td_model: dict | None = None) -> dict:
         ah = hashlib.sha256(canonical_actions(actions)).hexdigest()
         if ah != cma["actions_hash"] or cma["nonce"].lower() != nonce_hex.lower() or cma["report_data"].lower() != ah + nonce_hex.lower():
             raise TraceInvalid("action log hash, nonce or report data mismatch")
-        status, _adv, td = A.verify_quote(cma["quote"])  # RuntimeError (Intel unreachable) propagates as an outage
+        if A.verify_quote is A._ORIG_VERIFY_QUOTE:
+            status, _adv, td = A.verify_quote(cma["quote"], archival=archival, archival_only=archival_only, used=used)
+        else:
+            status, _adv, td = A.verify_quote(cma["quote"])
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise TraceInvalid(f"malformed compose-manager attestation ({type(e).__name__})") from e
     if td["report_data"].lower() != ah + nonce_hex.lower():
@@ -181,19 +190,38 @@ def trace(report: dict, nonce_hex: str, td_model: dict | None = None) -> dict:
     if td_model is not None and any(td[k] != td_model[k] for k in same_cvm):
         raise TraceInvalid("compose-manager quote is from a different CVM than the model report")
     repo = _repo(report)
+    cf = (archival or {}).get("compose_files") or {}
 
     def compose(a: dict) -> dict:
-        raw = _fetch_compose_bytes(repo, a["commit"], a["file"])
+        from fuin import archival as archival_mod
+        ck = compose_key(repo, a["commit"], a["file"])
+        if archival_only:
+            if ck not in cf:
+                raise RuntimeError(f"archival compose file missing: {ck}")
+            raw = archival_mod.decode_compose_entry(cf[ck])
+            if used is not None:
+                used.record("compose", int(archival["captured_at"]))
+        else:
+            try:
+                raw = _fetch_compose_bytes(repo, a["commit"], a["file"])
+            except (requests.RequestException, TraceUnavailable):
+                if ck in cf:
+                    raw = archival_mod.decode_compose_entry(cf[ck])
+                    if used is not None:
+                        used.record("compose", int(archival["captured_at"]))
+                else:
+                    raise
         sha_hex = hashlib.sha256(raw).hexdigest()
-        # Check file_sha256 on EVERY read (whether fresh or cached in memory/disk).
+        # Check file_sha256 on EVERY read (whether fresh, cached, or archival).
         if a.get("file_sha256") and sha_hex != a["file_sha256"]:
             raise TraceInvalid(f"{a['file']}@{a['commit'][:10]} does not match the logged sha256")
         return {"doc": _parse_compose(raw, sha_hex), "sha_checked": bool(a.get("file_sha256"))}
 
-    # Prefetch uncached compose files needed for actions that omit `services` in parallel.
-    no_svc_coords = list(dict.fromkeys((a["commit"], a["file"]) for a in reversed(actions)
-                                       if a["action"] in (UP, DOWN) and not a.get("services")))
-    _prefetch_compose(repo, no_svc_coords)
+    # Prefetch uncached compose files needed for actions that omit `services` in parallel (live mode only).
+    if not archival_only:
+        no_svc_coords = list(dict.fromkeys((a["commit"], a["file"]) for a in reversed(actions)
+                                           if a["action"] in (UP, DOWN) and not a.get("services")))
+        _prefetch_compose(repo, no_svc_coords)
 
     latest: dict[str, dict] = {}  # service -> the last up/down action that touched it
     for a in reversed(actions):
@@ -203,9 +231,10 @@ def trace(report: dict, nonce_hex: str, td_model: dict | None = None) -> dict:
         for n in names:
             latest.setdefault(n, a)
 
-    # Prefetch any remaining active-service compose files in parallel.
-    up_coords = list(dict.fromkeys((a["commit"], a["file"]) for a in latest.values() if a["action"] == UP))
-    _prefetch_compose(repo, up_coords)
+    # Prefetch any remaining active-service compose files in parallel (live mode only).
+    if not archival_only:
+        up_coords = list(dict.fromkeys((a["commit"], a["file"]) for a in latest.values() if a["action"] == UP))
+        _prefetch_compose(repo, up_coords)
 
     model = report["model_name"]
     serving = []
@@ -241,6 +270,10 @@ def trace(report: dict, nonce_hex: str, td_model: dict | None = None) -> dict:
     if loose:
         raise TraceUnavailable(f"service {loose} isn't pinned: its image digest, weights, weights revision and compose sha256 are all required")
     return {"repo": repo, "cm_quote_status": status, "services": sorted(serving, key=lambda s: s["service"])}
+
+
+_ORIG_TRACE = trace
+
 
 def unpinned(serving: list[dict]) -> str | None:
     """The first serving service whose trace doesn't pin what ran, or None. A trace has to pin it: a mutable image tag,
@@ -331,18 +364,8 @@ def _slsa_bundle(repo: str, digest: str) -> bytes | None:
         return blob or None
 
 
-def build_provenance(image: str) -> dict | None:
-    """Verify the SLSA v1 provenance NEAR publishes for a Docker Hub image digest against sigstore's public-good trust
-    root: signed by a GitHub Actions workflow in NEAR AI's organisation, logged in Rekor, and about exactly this digest.
-    Returns the builder workflow and source commit; None if the image has none; raises ProvenanceInvalid if a bundle
-    fails; registry or sigstore outages raise requests errors."""
-    m = re.fullmatch(r"(?:docker\.io/)?([a-z0-9][\w.-]*(?:/[\w.-]+)?)@(sha256:[0-9a-f]{64})", image)
-    if not m:
-        return None
-    repo, digest = (m.group(1) if "/" in m.group(1) else "library/" + m.group(1)), m.group(2)
-    blob = _slsa_bundle(repo, digest)
-    if blob is None:
-        return None
+def verify_slsa_bundle(blob: bytes, digest: str) -> dict:
+    """Verify a raw Sigstore SLSA v1 bundle offline against policy/sigstore-trusted-root.json for `digest` (sha256:...)."""
     from cryptography import x509
     from sigstore.models import Bundle, TrustedRoot
     from sigstore.verify import Verifier, policy
@@ -367,3 +390,38 @@ def build_provenance(image: str) -> dict | None:
     wf = (bd.get("externalParameters") or {}).get("workflow") or {}
     commit = next((d["digest"]["gitCommit"] for d in bd.get("resolvedDependencies", []) if "gitCommit" in d.get("digest", {})), None)
     return {"builder": builder, "repository": wf.get("repository"), "workflow": wf.get("path"), "ref": wf.get("ref"), "commit": commit}
+
+
+def build_provenance(image: str, *, archival: dict | None = None, archival_only: bool = False, used=None) -> dict | None:
+    """Verify the SLSA v1 provenance NEAR publishes for a Docker Hub image digest against sigstore's public-good trust
+    root: signed by a GitHub Actions workflow in NEAR AI's organisation, logged in Rekor, and about exactly this digest.
+    Returns the builder workflow and source commit; None if the image has none; raises ProvenanceInvalid if a bundle
+    fails; registry or sigstore outages raise requests errors."""
+    m = re.fullmatch(r"(?:docker\.io/)?([a-z0-9][\w.-]*(?:/[\w.-]+)?)@(sha256:[0-9a-f]{64})", image)
+    if not m:
+        return None
+    repo, digest = (m.group(1) if "/" in m.group(1) else "library/" + m.group(1)), m.group(2)
+    bundles = (archival or {}).get("slsa_bundles") or {}
+
+    def _from_archival():
+        if digest not in bundles:
+            return None
+        res = verify_slsa_bundle(json.dumps(bundles[digest], separators=(",", ":")).encode("utf-8"), digest)
+        if used is not None:
+            used.record("slsa", int(archival["captured_at"]))
+        return res
+
+    if archival_only:
+        return _from_archival()
+    try:
+        blob = _slsa_bundle(repo, digest)
+    except requests.RequestException:
+        if digest in bundles:
+            return _from_archival()
+        raise
+    if blob is None:
+        return _from_archival() if digest in bundles else None
+    return verify_slsa_bundle(blob, digest)
+
+
+_ORIG_BUILD_PROVENANCE = build_provenance

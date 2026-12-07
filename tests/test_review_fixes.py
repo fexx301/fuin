@@ -47,7 +47,9 @@ def test_2_malformed_nested_evidence_is_refused_not_a_crash():
 
 
 def test_2_every_published_certificate_still_passes_the_form_check():
-    for f in sorted((CERT.parent).glob("cert-*.json")):
+    for f in sorted(CERT.parent.glob("cert-*.json")):
+        if f.name.endswith(".archival.json"):
+            continue
         verify._validate(json.loads(f.read_text()))
 
 
@@ -102,6 +104,8 @@ def test_10_tee_rounds_seal_only_settings_the_tee_can_rebuild():
 
 def test_10_every_published_policy_is_still_supported():
     for f in sorted(CERT.parent.glob("cert-*.json")):
+        if f.name.endswith(".archival.json"):
+            continue
         b = json.loads(f.read_text())["benchmark"]
         from fuin import policy as P
         assert P.unsupported_reason(b["policy"], b["n"], b["models"]) is None, f.name

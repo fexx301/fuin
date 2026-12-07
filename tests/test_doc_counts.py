@@ -14,7 +14,7 @@ def _num(s):
 
 
 def test_doc_counts_match_the_artifacts():
-    certs = [json.loads(p.read_text()) for p in ROOT.glob("examples/cert-*.json")]
+    certs = [json.loads(p.read_text()) for p in ROOT.glob("examples/cert-*.json") if not p.name.endswith(".archival.json")]
     sizes = {c["benchmark"]["id"]: c["benchmark"]["n"] for c in certs}
     by_round = [sizes[r] for r in sorted(sizes, key=lambda r: int(r.rsplit("-r", 1)[1]))]
     fixtures = json.loads((ROOT / "examples/tampered/manifest.json").read_text())["fixtures"]
