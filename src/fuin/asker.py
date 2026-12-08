@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 import requests
@@ -191,6 +192,12 @@ def run(bid: str, model: str, host, tries: int = 3, max_spend: float | None = No
     return st
 
 
+# OutLayer keeps running an ask up to its 180 s cap after NEAR's ~125 s yield window reports failure, and writes its final
+# record then; a retry sent sooner finds the item still pending and makes a second model call
+# (evidence/2026-12-07-outlayer-spike/, round 8 item 37). Waiting past the cap lets the retry read that record instead.
+ASK_RETRY_AFTER_S = 185
+
+
 def ask_item(st: dict, model: str, i: int, sign_ask, tries: int = 3) -> dict:
     """Ask one item and record its row. The signed ask is saved before it is sent, so a rerun after an interruption waits
     for that same ask instead of sending another: a second ask of an item still in flight would be a second model call."""
@@ -199,7 +206,7 @@ def ask_item(st: dict, model: str, i: int, sign_ask, tries: int = 3) -> dict:
         try:
             p = rn.get("pending_ask")
             if not p or p["i"] != i:
-                p = rn["pending_ask"] = {"i": i, **sign_ask()}
+                p = rn["pending_ask"] = {"i": i, **sign_ask(), "sent_at": time.time()}
                 owner.save(st)  # on disk before the enclave sees it
             else:
                 print(f"  {i}: waiting for the ask sent earlier ({p['tx']})", flush=True)
@@ -211,10 +218,14 @@ def ask_item(st: dict, model: str, i: int, sign_ask, tries: int = 3) -> dict:
         except near.RpcError as e:  # the network, not the ask: keep the pending ask, so the rerun waits for it
             raise SystemExit(f"item {i}: couldn't reach the chain ({str(e)[:120]}); rerun `fuin ask`: the ask in flight is kept")
         except RuntimeError as e:
-            rn.pop("pending_ask", None)
+            sent_at = (rn.pop("pending_ask", None) or {}).get("sent_at")
             rn["attempt_log"].append({"i": i, "attempt": attempt, "error": str(e)[:200]})
             owner.save(st)
             print(f"  {i}: attempt {attempt + 1} failed: {str(e)[:120]}", flush=True)
+            wait = (sent_at + ASK_RETRY_AFTER_S - time.time()) if sent_at else 0
+            if attempt + 1 < tries and wait > 0:
+                print(f"  {i}: waiting {wait:.0f} s before retrying, so an ask the enclave may still be running finishes first", flush=True)
+                time.sleep(wait)
     else:
         raise SystemExit(f"item {i}: {tries} asks failed; rerun `fuin ask` to resume (a recorded answer is never re-asked)")
     rn["rows"].append(row)

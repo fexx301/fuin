@@ -205,5 +205,25 @@ def test_a_failed_ask_is_logged_and_the_next_attempt_is_a_new_ask(monkeypatch, t
             raise RuntimeError("OutLayer execution failed")
         return {"score": 0, "a": 2}
     monkeypatch.setattr(tee, "outcome", outcome)
+    clock, slept = [1000.0], []
+    monkeypatch.setattr(asker.time, "time", lambda: clock[0])
+    monkeypatch.setattr(asker.time, "sleep", lambda s: slept.append(s) or clock.__setitem__(0, clock[0] + s))
     row = asker.ask_item(st, MODEL, 0, lambda: n.append(1) or {"tx": f"ask{len(n)}", "signed_b64": "s"})
     assert row["ask_tx"] == "ask2" and len(st["runs"][MODEL]["attempt_log"]) == 1
+    # the retry waited until ASK_RETRY_AFTER_S after the first ask was sent, so an ask still running in the enclave finishes
+    assert slept == [asker.ASK_RETRY_AFTER_S]
+
+
+def test_no_wait_after_the_last_attempt_or_once_the_cap_has_passed(monkeypatch, tmp_path):
+    st, n = _asked(monkeypatch, tmp_path), []
+    clock, slept = [1000.0], []
+    monkeypatch.setattr(asker.time, "time", lambda: clock[0])
+    monkeypatch.setattr(asker.time, "sleep", lambda s: slept.append(s))
+
+    def slow_fail(p, signer):
+        clock[0] += 300  # the failure was reported after the cap: nothing can still be running
+        raise RuntimeError("OutLayer execution failed")
+    monkeypatch.setattr(tee, "outcome", slow_fail)
+    with pytest.raises(SystemExit, match="3 asks failed"):
+        asker.ask_item(st, MODEL, 0, lambda: n.append(1) or {"tx": f"ask{len(n)}", "signed_b64": "s"})
+    assert slept == [] and len(n) == 3
