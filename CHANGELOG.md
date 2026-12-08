@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1 (2026-12-08)
+
+- **`fuin ask` waits before retrying a failed ask.** OutLayer can keep running an ask for up to 180 s after NEAR's ~125 s window reports failure. A retry sent sooner found the item still pending and made a second model call (round 8, item 37). The retry now waits until 185 s after the failed ask was sent, so it reads the enclave's finished answer instead. Found by the OutLayer spike (`evidence/2026-12-07-outlayer-spike/`).
+- **Repository tooling (not in the package):** `scripts/pin_nras_keys.py` pins the NVIDIA key a new archive was signed with, only if NVIDIA's live key set lists it and the archived token verifies under it. `scripts/release_policy.sh` now also releases newly pinned keys.
+
 ## 1.5.0 (2026-12-08)
 
 Every published certificate gives the same verdict as before, and every tamper fixture is refused for the same reason. Design: `docs/design/phase3.md`.
